@@ -209,6 +209,10 @@ public final class VillageKnightManager implements Listener {
                 && garrisons.size() < VillageKnightStore.MAX_GARRISONS;
     }
 
+    public boolean hasVillage(int villageId) {
+        return garrisons.containsKey(villageId);
+    }
+
     /**
      * Enregistre la garnison une fois la construction du village terminée.
      *
@@ -233,8 +237,10 @@ public final class VillageKnightManager implements Listener {
             );
             return false;
         }
-        if (!garrisons.containsKey(villageId)
-                && garrisons.size() >= VillageKnightStore.MAX_GARRISONS) {
+        if (garrisons.containsKey(villageId)) {
+            return false;
+        }
+        if (garrisons.size() >= VillageKnightStore.MAX_GARRISONS) {
             plugin.getLogger().severe(
                     "[Chevaliers] Garnison " + villageId
                             + " non créée : limite de "
@@ -289,7 +295,6 @@ public final class VillageKnightManager implements Listener {
             return false;
         }
 
-        removeGarrisonInternal(villageId, true);
         garrisons.put(villageId, planned);
         rebuildScanOrder();
         dirty = true;

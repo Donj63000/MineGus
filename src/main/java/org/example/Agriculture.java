@@ -13,7 +13,6 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
@@ -23,6 +22,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
@@ -60,8 +60,8 @@ public final class Agriculture implements CommandExecutor, Listener {
     private final List<FieldSession> sessions = new ArrayList<>();
 
     // Fichier de persistance
-    private final File farmsFile;
-    private final YamlConfiguration farmsYaml;
+    private final SessionYamlStore farms;
+    private final Map<String, FieldSession> restoringFields = new HashMap<>();
 
     /**
      * Sélections en cours : joueur -> sélection (corner1, corner2).
@@ -86,8 +86,8 @@ public final class Agriculture implements CommandExecutor, Listener {
         Bukkit.getPluginManager().registerEvents(this, plugin);
 
         // Prépare le fichier farms.yml pour la persistance
-        this.farmsFile = new File(plugin.getDataFolder(), "farms.yml");
-        this.farmsYaml = YamlConfiguration.loadConfiguration(farmsFile);
+        File farmsFile = new File(plugin.getDataFolder(), "farms.yml");
+        this.farms = new SessionYamlStore(farmsFile, "farms", plugin.getLogger());
     }
 
     /* =========================================================== */
@@ -435,27 +435,31 @@ public final class Agriculture implements CommandExecutor, Listener {
     /*                           PERSISTANCE                       */
     /* =========================================================== */
     public void saveAllSessions() {
-        farmsYaml.set("farms", null);
-        int index = 0;
-        for (FieldSession session : sessions) {
-            farmsYaml.createSection("farms." + index++, session.toMap());
-        }
-        YamlFiles.saveAtomically(
-                farmsYaml,
-                farmsFile,
-                plugin.getLogger(),
-                "farms.yml"
-        );
+        farms.save(sessions.stream()
+                .filter(session -> !restoringFields.containsValue(session))
+                .map(FieldSession::toMap));
     }
 
     public void loadSavedSessions() {
-        ConfigurationSection root = farmsYaml.getConfigurationSection("farms");
+        loadSavedSessions(null);
+    }
+
+    @EventHandler
+    public void onWorldLoad(WorldLoadEvent event) {
+        loadSavedSessions(event.getWorld().getUID());
+    }
+
+    private void loadSavedSessions(UUID loadedWorld) {
+        ConfigurationSection root = farms.pendingEntries();
         if (root == null) {
             return;
         }
 
         int loaded = 0;
         for (String key : root.getKeys(false)) {
+            if (restoringFields.containsKey(key)) {
+                continue;
+            }
             if (sessions.size() >= MAX_ACTIVE_FIELDS) {
                 plugin.getLogger().warning(
                         "[Agriculture] Limite de " + MAX_ACTIVE_FIELDS
@@ -471,6 +475,9 @@ public final class Agriculture implements CommandExecutor, Listener {
 
             try {
                 UUID worldId = parseUuid(section.getString("world"));
+                if (loadedWorld != null && !loadedWorld.equals(worldId)) {
+                    continue;
+                }
                 World world = worldId == null ? null : Bukkit.getWorld(worldId);
                 if (world == null) {
                     plugin.getLogger().warning(
@@ -519,10 +526,17 @@ public final class Agriculture implements CommandExecutor, Listener {
                         ownerId
                 );
                 Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                    restoringFields.remove(key);
+                    if (!sessions.contains(session) || Bukkit.getWorld(worldId) != world) {
+                        sessions.remove(session);
+                        return;
+                    }
                     try {
                         session.start();
+                        farms.restored(key);
                     } catch (RuntimeException failure) {
                         sessions.remove(session);
+                        session.stop();
                         plugin.getLogger().log(
                                 Level.SEVERE,
                                 "[Agriculture] Échec du redémarrage d'un champ.",
@@ -530,6 +544,7 @@ public final class Agriculture implements CommandExecutor, Listener {
                         );
                     }
                 }, 20L);
+                restoringFields.put(key, session);
                 sessions.add(session);
                 loaded++;
             } catch (RuntimeException failure) {

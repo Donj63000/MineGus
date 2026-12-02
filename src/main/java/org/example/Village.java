@@ -32,6 +32,7 @@ import org.example.village.VillageLayoutSettings;
 import org.example.village.VillageLightingBuilder;
 import org.example.village.VillageKnightManager;
 import org.example.village.VillageTreasuryManager;
+import org.example.village.VillageTreasury;
 import org.example.village.VillagePopulationSettings;
 import org.example.village.VillageStyle;
 import org.example.village.WallBuilder;
@@ -90,6 +91,7 @@ public final class Village implements CommandExecutor {
     private VillageGenerationSession currentSession;
     private UUID currentSessionOwner;
     private BukkitTask activeBuildTask;
+    private boolean rollbackPending;
 
     public Village(JavaPlugin plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
@@ -187,12 +189,17 @@ public final class Village implements CommandExecutor {
                         + "administrateur peut l'annuler.");
                 return true;
             }
+            if (currentSession == null) {
+                player.sendMessage(ChatColor.GRAY
+                        + "Aucun village généré n'est actuellement enregistré.");
+                return true;
+            }
             boolean restored = undoVillage();
             player.sendMessage(restored
                     ? ChatColor.YELLOW
                     + "Le village a été annulé et le terrain restauré."
-                    : ChatColor.GRAY
-                    + "Aucun village généré n'est actuellement enregistré.");
+                    : ChatColor.RED
+                    + "La restauration du village est incomplète. Consulte les logs.");
             return true;
         }
 
@@ -328,6 +335,16 @@ public final class Village implements CommandExecutor {
                     "VillageEntityManager indisponible : "
                             + throwable.getClass().getSimpleName());
         }
+        while ((treasuryManager != null && treasuryManager.hasVillage(villageId))
+                || (knightManager != null && knightManager.hasVillage(villageId))
+                || VillageEntityManager.usesVillageId(plugin, villageId)) {
+            villageId++;
+        }
+        if (villageEntitiesEnabled && !VillageEntityManager.canPersistMerchants(plugin)) {
+            plugin.getLogger().severe(
+                    "Village non généré : le registre des marchands est en lecture seule.");
+            return false;
+        }
 
         /*
          * Le pré-contrôle intervient avant la création de la première tâche de
@@ -390,6 +407,37 @@ public final class Village implements CommandExecutor {
         int flatMaxX = wallBounds[1] + 2;
         int flatMinZ = wallBounds[2] - 2;
         int flatMaxZ = wallBounds[3] + 12;
+
+        Queue<Runnable> treasuryActions = new LinkedList<>();
+        TreasuryBuilder.Plan treasuryPlan = treasuryEnabled
+                ? TreasuryBuilder.build(
+                        villageCenter, rz, baseY, treasuryActions,
+                        (x, y, z, material) ->
+                                setBlockTracked(session, world, x, y, z, material))
+                : null;
+        if (treasuryEnabled && treasuryPlan == null) {
+            rollbackSession(session);
+            return false;
+        }
+
+        if (treasuryManager != null) {
+            List<VillageTreasury.Cuboid> workZones = new ArrayList<>();
+            // Le terrassement peut atteindre le sommet ou la base d'une colonne.
+            workZones.add(new VillageTreasury.Cuboid(
+                    flatMinX - TERRAIN_FEATHER, flatMaxX + TERRAIN_FEATHER,
+                    world.getMinHeight(), world.getMaxHeight() - 1,
+                    flatMinZ - TERRAIN_FEATHER, flatMaxZ + TERRAIN_FEATHER));
+            if (treasuryPlan != null) {
+                workZones.addAll(treasuryPlan.protectedZones());
+            }
+            if (treasuryManager.intersectsProtectedZones(world, workZones)) {
+                plugin.getLogger().warning(
+                        "Génération refusée : les travaux toucheraient une salle des coffres existante.");
+                rollbackSession(session);
+                return false;
+            }
+        }
+
         todo.addAll(prepareGroundActions(
                 session,
                 world,
@@ -498,28 +546,8 @@ public final class Village implements CommandExecutor {
          * utilise le même callback transactionnel : une erreur ou
          * /village undo restaure donc aussi chaque bloc souterrain.
          */
-        TreasuryBuilder.Plan treasuryPlan = null;
-        if (treasuryEnabled) {
-            treasuryPlan = TreasuryBuilder.build(
-                    villageCenter,
-                    rz,
-                    baseY,
-                    todo,
-                    (x, y, z, material) ->
-                            setBlockTracked(
-                                    session,
-                                    world,
-                                    x,
-                                    y,
-                                    z,
-                                    material
-                            )
-            );
-            if (treasuryPlan == null) {
-                rollbackSession(session);
-                return false;
-            }
-
+        if (treasuryPlan != null) {
+            todo.addAll(treasuryActions);
             session.getAnchors().put(
                     "treasury",
                     treasuryPlan.roomAnchor().clone()
@@ -556,13 +584,13 @@ public final class Village implements CommandExecutor {
         final int resolvedVillageId = villageId;
         final TreasuryBuilder.Plan resolvedTreasuryPlan = treasuryPlan;
         if (villageEntitiesEnabled) {
-            todo.add(() -> VillageEntityManager.spawnInitial(
-                    plugin,
-                    villageCenter,
-                    session.getAnchors(),
-                    resolvedVillageId,
-                    populationSettings
-            ));
+            todo.add(() -> {
+                session.markPopulationStarted();
+                VillageEntityManager.spawnInitial(
+                        plugin, villageCenter, session.getAnchors(),
+                        resolvedVillageId, populationSettings
+                );
+            });
         }
 
         /*
@@ -571,6 +599,19 @@ public final class Village implements CommandExecutor {
          * rollback transactionnel au lieu de laisser une banque non gérée.
          */
         if (treasuryManager != null && resolvedTreasuryPlan != null) {
+            Set<Long> chunkCoordinates = new LinkedHashSet<>();
+            for (VillageTreasury.BlockPoint point : resolvedTreasuryPlan.containers()) {
+                chunkCoordinates.add(chunkKey(point.x(), point.z()));
+            }
+            VillageTreasury.BlockPoint ledger = resolvedTreasuryPlan.ledger();
+            chunkCoordinates.add(chunkKey(ledger.x(), ledger.z()));
+            for (Location guard : resolvedTreasuryPlan.guardAnchors()) {
+                chunkCoordinates.add(chunkKey(guard.getBlockX(), guard.getBlockZ()));
+            }
+            for (long chunk : chunkCoordinates) {
+                todo.add(() -> session.reserveChunk(
+                        plugin, world.getChunkAt((int) (chunk >> 32), (int) chunk)));
+            }
             todo.add(() -> {
                 if (!treasuryManager.registerVillage(
                         resolvedVillageId,
@@ -649,8 +690,7 @@ public final class Village implements CommandExecutor {
         GlobalProgressionManager progression = getGlobalProgression();
         if (session != null) {
             session.rememberOriginal(
-                    block.getLocation(),
-                    block.getBlockData(),
+                    block,
                     progression != null
                             && progression.isArtificialBlock(block)
             );
@@ -683,8 +723,7 @@ public final class Village implements CommandExecutor {
         GlobalProgressionManager progression = getGlobalProgression();
         if (session != null) {
             session.rememberOriginal(
-                    block.getLocation(),
-                    block.getBlockData(),
+                    block,
                     progression != null
                             && progression.isArtificialBlock(block)
             );
@@ -726,12 +765,19 @@ public final class Village implements CommandExecutor {
                                         int z,
                                         EntityType type) {
         return () -> {
+            Block block = world.getBlockAt(x, y, z);
+            if (session != null) {
+                // Le spawner existant peut déjà avoir le bon matériau et un autre état.
+                GlobalProgressionManager progression = getGlobalProgression();
+                session.rememberOriginal(block,
+                        progression != null && progression.isArtificialBlock(block));
+                session.markPopulationStarted();
+            }
             setBlockTracked(session, world, x, y, z, Material.SPAWNER);
             if (session != null) {
                 session.trackSpawner(new Location(world, x, y, z));
             }
 
-            Block block = world.getBlockAt(x, y, z);
             if (block.getState() instanceof CreatureSpawner spawner) {
                 spawner.setSpawnedType(type);
 
@@ -802,6 +848,7 @@ public final class Village implements CommandExecutor {
                             0.5D
                     );
             try {
+                session.markPopulationStarted();
                 Villager villager = (Villager) world.spawnEntity(
                         spawnLocation,
                         EntityType.VILLAGER
@@ -1176,6 +1223,7 @@ public final class Village implements CommandExecutor {
                 }
 
                 if (queue.isEmpty()) {
+                    session.releaseChunks(plugin);
                     plugin.getLogger().info(
                             "Village " + session.getVillageId()
                                     + " construit avec succès."
@@ -1191,6 +1239,10 @@ public final class Village implements CommandExecutor {
 
     private void clearActiveTask() {
         activeBuildTask = null;
+    }
+
+    private static long chunkKey(int x, int z) {
+        return ((long) (x >> 4) << 32) | ((z >> 4) & 0xFFFF_FFFFL);
     }
 
     /**
@@ -1501,11 +1553,14 @@ public final class Village implements CommandExecutor {
         boolean generationInProgress = activeBuildTask != null;
         cancelActiveBuild();
 
-        if (generationInProgress && session != null) {
+        if ((generationInProgress || rollbackPending) && session != null) {
             rollbackSession(session);
             return;
         }
 
+        if (session != null) {
+            session.releaseChunks(plugin);
+        }
         currentSession = null;
         currentSessionOwner = null;
     }
@@ -1521,8 +1576,7 @@ public final class Village implements CommandExecutor {
         }
 
         cancelActiveBuild();
-        rollbackSession(session);
-        return true;
+        return rollbackSession(session);
     }
 
     private void cancelActiveBuild() {
@@ -1532,20 +1586,30 @@ public final class Village implements CommandExecutor {
         }
     }
 
-    private void rollbackSession(VillageGenerationSession session) {
+    private boolean rollbackSession(VillageGenerationSession session) {
         if (session == null) {
-            return;
+            return false;
         }
 
-        /*
-         * On détache la session avant la restauration : aucune commande ou
-         * tâche résiduelle ne peut alors enregistrer les blocs restaurés.
-         */
-        if (currentSession == session) {
-            currentSession = null;
-            currentSessionOwner = null;
+        rollbackPending = true;
+        try {
+            boolean restored = restoreVillage(session);
+            if (restored && currentSession == session) {
+                currentSession = null;
+                currentSessionOwner = null;
+            }
+            rollbackPending = !restored;
+            return restored;
+        } catch (RuntimeException | LinkageError failure) {
+            plugin.getLogger().log(Level.SEVERE,
+                    "Impossible de terminer la restauration du village.", failure);
+            return false;
+        } finally {
+            session.releaseChunks(plugin);
         }
+    }
 
+    private boolean restoreVillage(VillageGenerationSession session) {
         VillageTreasuryManager treasuryManager =
                 getVillageTreasuryManager();
         if (treasuryManager != null
@@ -1570,34 +1634,51 @@ public final class Village implements CommandExecutor {
                 new ArrayList<>(session.getOriginalBlocks().entrySet());
         Collections.reverse(originals);
         GlobalProgressionManager progression = getGlobalProgression();
+        boolean restored = true;
         for (Map.Entry<Location, BlockData> entry : originals) {
             Location location = entry.getKey();
             if (location.getWorld() == null) {
                 continue;
             }
-            Block block = location.getBlock();
-            block.setBlockData(
-                    entry.getValue().clone(),
-                    false
-            );
-            if (progression != null) {
-                progression.synchronizeArtificialBlock(
-                        block,
-                        session.wasOriginalArtificial(location)
-                );
+            try {
+                Block block = location.getBlock();
+                block.setBlockData(entry.getValue().clone(), false);
+                if (progression != null) {
+                    progression.synchronizeArtificialBlock(
+                            block, session.wasOriginalArtificial(location));
+                }
+            } catch (RuntimeException | LinkageError failure) {
+                restored = false;
+                plugin.getLogger().log(Level.SEVERE,
+                        "Impossible de restaurer un bloc du village à " + location, failure);
             }
         }
 
-        try {
-            VillageEntityManager.cleanup(
-                    plugin,
-                    session.getVillageId()
-            );
-        } catch (RuntimeException | LinkageError throwable) {
-            plugin.getLogger().warning(
-                    "Nettoyage des entités du village incomplet : "
-                            + throwable.getClass().getSimpleName()
-            );
+        // Les blocs d'un coffre double doivent exister avant de restaurer leurs inventaires.
+        for (var entry : session.getOriginalTileStates().entrySet()) {
+            try {
+                if (!entry.getValue().update(true, false)) {
+                    restored = false;
+                    plugin.getLogger().severe(
+                            "Le bloc avec état n'a pas été restauré à " + entry.getKey());
+                }
+            } catch (RuntimeException | LinkageError failure) {
+                restored = false;
+                plugin.getLogger().log(Level.SEVERE,
+                        "Impossible de restaurer les données du bloc à " + entry.getKey(),
+                        failure);
+            }
         }
+
+        if (session.isPopulationStarted()) {
+            try {
+                VillageEntityManager.cleanupPopulation(plugin, session.getVillageId());
+            } catch (RuntimeException | LinkageError throwable) {
+                restored = false;
+                plugin.getLogger().log(Level.WARNING,
+                        "Nettoyage des entités du village incomplet.", throwable);
+            }
+        }
+        return restored;
     }
 }

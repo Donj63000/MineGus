@@ -33,7 +33,7 @@ class JobManagerHudTest {
 
     @Test
     void bossBarAppearsOnlyWhileMiningAndHidesAfterDelay() throws Exception {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
         JobManager jobManager = plugin.getJobManager();
         Player player = mock(Player.class);

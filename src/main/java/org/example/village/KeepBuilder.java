@@ -1371,14 +1371,19 @@ public final class KeepBuilder {
             );
         }
 
-        // Armurerie à l'ouest, hors de l'emprise de l'escalier principal.
-        int armoryX = centerX - 5;
+        /*
+         * Armurerie à l'ouest. Elle est reculée de deux blocs vers le nord :
+         * sa façade reste ainsi accessible malgré le nouveau puits d'escalier
+         * du trésor, dont le garde-corps occupe la bande voisine au sud.
+         */
+        int armoryX = centerX - 6;
+        int armorySouthZ = geometry.bodySouthZ() - 6;
         place(
                 queue,
                 setBlock,
                 armoryX,
                 baseY + 1,
-                geometry.bodySouthZ() - 4,
+                armorySouthZ,
                 Material.SMITHING_TABLE
         );
         place(
@@ -1386,7 +1391,7 @@ public final class KeepBuilder {
                 setBlock,
                 armoryX,
                 baseY + 1,
-                geometry.bodySouthZ() - 5,
+                armorySouthZ - 1,
                 Material.ANVIL
         );
         place(
@@ -1394,19 +1399,19 @@ public final class KeepBuilder {
                 setBlock,
                 armoryX,
                 baseY + 1,
-                geometry.bodySouthZ() - 6,
+                armorySouthZ - 2,
                 Material.GRINDSTONE
         );
         queue.add(() -> VillageStyle.setDirectional(
                 world,
                 armoryX,
                 baseY + 1,
-                geometry.bodySouthZ() - 6,
+                armorySouthZ - 2,
                 Material.GRINDSTONE,
                 BlockFace.EAST
         ));
-        for (int z = geometry.bodySouthZ() - 8;
-             z <= geometry.bodySouthZ() - 7;
+        for (int z = armorySouthZ - 4;
+             z <= armorySouthZ - 3;
              z++) {
             int barrelZ = z;
             place(

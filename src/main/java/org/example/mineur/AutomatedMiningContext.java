@@ -1,6 +1,12 @@
 package org.example.mineur;
 
+import org.bukkit.block.Block;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.example.MinePlugin;
+import org.example.progression.GlobalProgressionManager;
+
 import java.util.function.Supplier;
+import java.util.logging.Level;
 
 /**
  * Marque temporairement les événements déclenchés par le mineur automatisé.
@@ -19,6 +25,22 @@ public final class AutomatedMiningContext {
 
     public static boolean isActive() {
         return DEPTH.get() > 0;
+    }
+
+    /** Met à jour la provenance seulement après la validation de la mutation. */
+    public static void synchronizeCommittedBlock(JavaPlugin plugin, Block block, boolean artificial) {
+        if (plugin instanceof MinePlugin minePlugin) {
+            GlobalProgressionManager progression = minePlugin.getGlobalProgressionManager();
+            if (progression != null) {
+                try {
+                    progression.synchronizeArtificialBlock(block, artificial);
+                } catch (RuntimeException exception) {
+                    plugin.getLogger().log(Level.WARNING,
+                            "Le bloc a été modifié, mais sa provenance n'a pas pu être enregistrée.",
+                            exception);
+                }
+            }
+        }
     }
 
     public static <T> T call(Supplier<T> action) {

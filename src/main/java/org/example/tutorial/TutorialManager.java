@@ -8,6 +8,7 @@ import org.bukkit.GameMode;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.World;
@@ -55,6 +56,7 @@ import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.LeatherArmorMeta;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
@@ -116,6 +118,8 @@ public final class TutorialManager implements CommandExecutor, Listener {
     private final TutorialSettings settings;
     private final ExecutorService ioExecutor;
     private final TutorialReturnStore returnStore;
+    private final NamespacedKey visitMarkerKey;
+    private final NamespacedKey legacyRestoredKey;
     private final TutorialTourDirector director;
     private final Map<UUID, TutorialSession> sessions = new HashMap<>();
     private final Map<UUID, PendingStart> pendingStarts = new HashMap<>();
@@ -143,6 +147,8 @@ public final class TutorialManager implements CommandExecutor, Listener {
                 ioExecutor,
                 plugin.getLogger()
         );
+        this.visitMarkerKey = new NamespacedKey(plugin, "tutorial_visit");
+        this.legacyRestoredKey = new NamespacedKey(plugin, "tutorial_legacy_restored");
         this.director = new TutorialTourDirector(this);
 
         PluginCommand command = plugin.getCommand("tuto");
@@ -206,7 +212,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
             cancelPendingStart(playerId, true);
             return true;
         }
-        if (returnStore.contains(playerId)) {
+        if (hasPendingReturn(player)) {
             player.sendMessage(
                     SYSTEM_PREFIX
                             + "Je termine d'abord ton retour de sécurité."
@@ -297,18 +303,20 @@ public final class TutorialManager implements CommandExecutor, Listener {
         }
 
         UUID playerId = player.getUniqueId();
+        UUID visitId = UUID.randomUUID();
         TutorialPlayerSnapshot snapshot =
                 TutorialPlayerSnapshot.capture(player);
         String worldName = createWorldName(playerId);
         PendingStart request = new PendingStart(
                 playerId,
+                visitId,
                 snapshot,
                 worldName
         );
 
         pendingStarts.put(playerId, request);
         reservedWorldNames.add(worldName);
-        returnStore.put(playerId, snapshot);
+        returnStore.put(playerId, visitId, snapshot);
 
         player.sendMessage(
                 SYSTEM_PREFIX
@@ -435,6 +443,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
         knownTutorialWorldNames.add(world.getName());
         TutorialSession session = new TutorialSession(
                 request.playerId(),
+                request.visitId(),
                 request.snapshot(),
                 world
         );
@@ -479,7 +488,10 @@ public final class TutorialManager implements CommandExecutor, Listener {
             return;
         }
 
-        preparePlayerForTutorial(player);
+        if (player.isDead() || player.isInsideVehicle()) {
+            failSession(session, "Relance /tuto quand tu es vivant et à pied.");
+            return;
+        }
         ArmorStand donjBot;
         try {
             donjBot = spawnDonjBot(
@@ -492,15 +504,23 @@ public final class TutorialManager implements CommandExecutor, Listener {
                     "Impossible de faire apparaître DonjBot.",
                     exception
             );
-            restoreAfterFailedEntry(session, player);
+            failSession(session, "DonjBot n'a pas pu rejoindre la visite.");
             return;
         }
 
+        // Tout enregistrement Paper après cette ligne permet de retrouver le snapshot.
+        player.getPersistentDataContainer().set(visitMarkerKey,
+                PersistentDataType.STRING, session.visitId().toString());
+        session.markPlayerModified();
+        preparePlayerForTutorial(player);
+
         Location playerLocation =
                 TutorialSceneBuilder.Station.WELCOME.location(session.world());
-        if (!teleportInternally(session, player, playerLocation)) {
+        if (player.getGameMode() != GameMode.ADVENTURE
+                || !teleportInternally(session, player, playerLocation)
+                || !matchesDestination(player.getLocation(), playerLocation)) {
             donjBot.remove();
-            restoreAfterFailedEntry(session, player);
+            failSession(session, "L'entrée dans le tutoriel a été refusée.");
             return;
         }
 
@@ -533,16 +553,6 @@ public final class TutorialManager implements CommandExecutor, Listener {
         director.start(session);
     }
 
-    private void restoreAfterFailedEntry(
-            TutorialSession session,
-            Player player) {
-        restorePlayerState(session.returnSnapshot(), player);
-        failSession(
-                session,
-                "La téléportation vers le tutoriel a été refusée."
-        );
-    }
-
     private void preparePlayerForTutorial(Player player) {
         player.closeInventory();
         player.setFlying(false);
@@ -562,7 +572,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
             return;
         }
         request.cancel();
-        returnStore.remove(playerId);
+        returnStore.discard(playerId, request.visitId());
         safeSaveReturnStore();
 
         Player player = Bukkit.getPlayer(playerId);
@@ -584,7 +594,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
         }
         pendingStarts.remove(request.playerId());
         request.cancel();
-        returnStore.remove(request.playerId());
+        returnStore.discard(request.playerId(), request.visitId());
         safeSaveReturnStore();
 
         Player player = Bukkit.getPlayer(request.playerId());
@@ -617,6 +627,10 @@ public final class TutorialManager implements CommandExecutor, Listener {
         if (session == null) {
             return;
         }
+        if (!session.playerModified()) {
+            discardPreparedSession(session, reason);
+            return;
+        }
 
         if (attempt == 0) {
             boolean firstRequest = session.beginEnding();
@@ -643,7 +657,8 @@ public final class TutorialManager implements CommandExecutor, Listener {
                 attempt == 0 ? plugin.getLogger() : null
         );
         boolean returned = destination != null
-                && teleportInternally(session, player, destination);
+                && teleportInternally(session, player, destination)
+                && matchesDestination(player.getLocation(), destination);
 
         if (!returned) {
             if (!shuttingDown && attempt < MAX_RETURN_ATTEMPTS) {
@@ -690,8 +705,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
                 restorePlayerState(session.returnSnapshot(), player);
         sessions.remove(playerId);
         if (stateRestored) {
-            returnStore.remove(playerId);
-            safeSaveReturnStore();
+            acknowledgeRestoration(player, session.visitId());
         } else {
             player.sendMessage(
                     "§c[MineGus] La position est restaurée, mais certains "
@@ -728,6 +742,10 @@ public final class TutorialManager implements CommandExecutor, Listener {
     }
 
     private void stopSessionForShutdown(TutorialSession session) {
+        if (!session.playerModified()) {
+            discardPreparedSession(session, EndReason.DISCONNECT);
+            return;
+        }
         if (!session.ending()) {
             session.beginEnding();
         }
@@ -740,11 +758,11 @@ public final class TutorialManager implements CommandExecutor, Listener {
             Location destination = session.returnSnapshot()
                     .resolveLocation(plugin.getLogger());
             returned = destination != null
-                    && teleportInternally(session, player, destination);
+                    && teleportInternally(session, player, destination)
+                    && matchesDestination(player.getLocation(), destination);
             if (returned
                     && restorePlayerState(session.returnSnapshot(), player)) {
-                returnStore.remove(session.playerId());
-                safeSaveReturnStore();
+                acknowledgeRestoration(player, session.visitId());
             }
         }
 
@@ -764,7 +782,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
             Player player) {
         try {
             snapshot.restoreState(player);
-            return true;
+            return player.getGameMode() == snapshot.gameMode();
         } catch (RuntimeException exception) {
             plugin.getLogger().log(
                     Level.SEVERE,
@@ -790,7 +808,31 @@ public final class TutorialManager implements CommandExecutor, Listener {
         session.cancelRuntime();
         releaseChunkTickets(session);
         sessions.remove(session.playerId());
+        if (!session.playerModified()) {
+            returnStore.discard(session.playerId(), session.visitId());
+            safeSaveReturnStore();
+        }
         cleanupWorld(session.world());
+    }
+
+    private void discardPreparedSession(TutorialSession session, EndReason reason) {
+        session.beginEnding();
+        session.cancelRuntime();
+        releaseChunkTickets(session);
+        sessions.remove(session.playerId());
+        returnStore.discard(session.playerId(), session.visitId());
+        safeSaveReturnStore();
+        if (shuttingDown) {
+            cleanupWorldImmediately(session.world());
+        } else {
+            cleanupWorld(session.world());
+        }
+        if (reason == EndReason.MANUAL) {
+            Player player = Bukkit.getPlayer(session.playerId());
+            if (player != null && player.isOnline()) {
+                player.sendMessage(SYSTEM_PREFIX + "Préparation annulée sans déplacement.");
+            }
+        }
     }
 
     void completeSession(TutorialSession session) {
@@ -812,21 +854,56 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     private void recoverOnlinePlayers() {
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (returnStore.contains(player.getUniqueId())) {
+            if (hasPendingReturn(player)) {
                 recoverPlayer(player, false);
             }
         }
     }
 
+    private UUID markedVisit(Player player) {
+        String rawId = player.getPersistentDataContainer().get(visitMarkerKey, PersistentDataType.STRING);
+        if (rawId == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(rawId);
+        } catch (IllegalArgumentException exception) {
+            plugin.getLogger().warning("Marqueur de visite invalide pour " + player.getUniqueId());
+            return null;
+        }
+    }
+
+    private boolean legacyRestored(Player player) {
+        return player.getPersistentDataContainer().has(legacyRestoredKey, PersistentDataType.BYTE);
+    }
+
+    private boolean hasPendingReturn(Player player) {
+        return player.getPersistentDataContainer().has(visitMarkerKey)
+                || (!legacyRestored(player) && returnStore.get(player.getUniqueId(), null) != null);
+    }
+
+    private void acknowledgeRestoration(Player player, UUID visitId) {
+        // Le prochain chargement des données Paper confirmera que le retour est durable.
+        if (visitId == null) {
+            player.getPersistentDataContainer().set(legacyRestoredKey, PersistentDataType.BYTE, (byte) 1);
+        } else {
+            player.getPersistentDataContainer().remove(visitMarkerKey);
+        }
+    }
+
     private void recoverPlayer(Player player, boolean notify) {
         UUID playerId = player.getUniqueId();
-        if (sessions.containsKey(playerId)
-                || pendingStarts.containsKey(playerId)) {
+        if (!player.isOnline() || sessions.containsKey(playerId)
+                || pendingStarts.containsKey(playerId) || !hasPendingReturn(player)) {
             return;
         }
 
-        TutorialPlayerSnapshot snapshot = returnStore.get(playerId);
+        UUID visitId = markedVisit(player);
+        boolean invalidMarker = visitId == null && player.getPersistentDataContainer().has(visitMarkerKey);
+        TutorialPlayerSnapshot snapshot = invalidMarker ? null : returnStore.get(playerId, visitId);
         if (snapshot == null) {
+            player.sendMessage("§c[MineGus] Le journal de retour du tutoriel est incomplet. "
+                    + "Un administrateur doit vérifier le serveur.");
             return;
         }
         Location destination = snapshot.resolveLocation(plugin.getLogger());
@@ -843,7 +920,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
         boolean returned = player.teleport(
                 destination,
                 PlayerTeleportEvent.TeleportCause.PLUGIN
-        );
+        ) && matchesDestination(player.getLocation(), destination);
         if (!returned) {
             player.sendMessage(
                     "§c[MineGus] Le retour de sécurité a été refusé. "
@@ -861,8 +938,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
             return;
         }
 
-        returnStore.remove(playerId);
-        safeSaveReturnStore();
+        acknowledgeRestoration(player, visitId);
         if (notify || wasInTutorialWorld) {
             player.sendMessage(
                     SYSTEM_PREFIX
@@ -870,6 +946,20 @@ public final class TutorialManager implements CommandExecutor, Listener {
                             + "d'origine."
             );
         }
+    }
+
+    static boolean matchesDestination(Location actual, Location expected) {
+        World actualWorld = actual.getWorld();
+        World expectedWorld = expected.getWorld();
+        if (actualWorld == null || expectedWorld == null
+                || !actualWorld.getUID().equals(expectedWorld.getUID())) {
+            return false;
+        }
+        return Math.abs(actual.getX() - expected.getX()) < 1.0E-4D
+                && Math.abs(actual.getY() - expected.getY()) < 1.0E-4D
+                && Math.abs(actual.getZ() - expected.getZ()) < 1.0E-4D
+                && Math.abs(Math.IEEEremainder(actual.getYaw() - expected.getYaw(), 360.0D)) < 1.0E-3D
+                && Math.abs(actual.getPitch() - expected.getPitch()) < 1.0E-3D;
     }
 
     private void safeSaveReturnStore() {
@@ -1167,7 +1257,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
             knownTutorialWorldNames.add(name);
 
             for (Player player : List.copyOf(world.getPlayers())) {
-                if (returnStore.contains(player.getUniqueId())) {
+                if (hasPendingReturn(player)) {
                     recoverPlayer(player, true);
                 } else {
                     Location fallback = findSafeFallbackWorld(world);
@@ -1306,16 +1396,19 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     private record PendingStart(
             UUID playerId,
+            UUID visitId,
             TutorialPlayerSnapshot snapshot,
             String worldName,
             AtomicBoolean cancelledFlag) {
 
         PendingStart(
                 UUID playerId,
+                UUID visitId,
                 TutorialPlayerSnapshot snapshot,
                 String worldName) {
             this(
                     playerId,
+                    visitId,
                     snapshot,
                     worldName,
                     new AtomicBoolean(false)
@@ -2232,11 +2325,15 @@ public final class TutorialManager implements CommandExecutor, Listener {
         return destination;
     }
 
+    private boolean isVisiting(Player player) {
+        TutorialSession session = sessions.get(player.getUniqueId());
+        return session != null && session.entered()
+                && session.world().getUID().equals(player.getWorld().getUID());
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onCommandPreprocess(PlayerCommandPreprocessEvent event) {
-        TutorialSession session =
-                sessions.get(event.getPlayer().getUniqueId());
-        if (session == null) {
+        if (!isVisiting(event.getPlayer())) {
             return;
         }
         if (!isTutoCommand(event.getMessage())) {
@@ -2276,10 +2373,11 @@ public final class TutorialManager implements CommandExecutor, Listener {
     public void onTeleport(PlayerTeleportEvent event) {
         TutorialSession session =
                 sessions.get(event.getPlayer().getUniqueId());
-        if (session != null) {
-            if (!session.isInternalTeleport()) {
-                event.setCancelled(true);
-            }
+        if (session != null && session.isInternalTeleport()) {
+            return;
+        }
+        if (isVisiting(event.getPlayer())) {
+            event.setCancelled(true);
             return;
         }
 
@@ -2302,14 +2400,14 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onPortal(PlayerPortalEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())) {
+        if (isVisiting(event.getPlayer())) {
             event.setCancelled(true);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBlockBreak(BlockBreakEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())
+        if (isVisiting(event.getPlayer())
                 || isTutorialWorld(event.getBlock().getWorld())) {
             event.setCancelled(true);
             event.setDropItems(false);
@@ -2319,7 +2417,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBlockPlace(BlockPlaceEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())
+        if (isVisiting(event.getPlayer())
                 || isTutorialWorld(event.getBlock().getWorld())) {
             event.setCancelled(true);
         }
@@ -2343,14 +2441,14 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInteract(PlayerInteractEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())) {
+        if (isVisiting(event.getPlayer())) {
             event.setCancelled(true);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInteractEntity(PlayerInteractEntityEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())
+        if (isVisiting(event.getPlayer())
                 || isTutorialWorld(event.getRightClicked().getWorld())) {
             event.setCancelled(true);
         }
@@ -2358,7 +2456,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onDrop(PlayerDropItemEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())) {
+        if (isVisiting(event.getPlayer())) {
             event.setCancelled(true);
         }
     }
@@ -2366,7 +2464,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onPickup(EntityPickupItemEvent event) {
         if (event.getEntity() instanceof Player player
-                && sessions.containsKey(player.getUniqueId())) {
+                && isVisiting(player)) {
             event.setCancelled(true);
         }
     }
@@ -2374,7 +2472,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInventoryClick(InventoryClickEvent event) {
         if (event.getWhoClicked() instanceof Player player
-                && sessions.containsKey(player.getUniqueId())) {
+                && isVisiting(player)) {
             event.setCancelled(true);
         }
     }
@@ -2382,30 +2480,28 @@ public final class TutorialManager implements CommandExecutor, Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInventoryDrag(InventoryDragEvent event) {
         if (event.getWhoClicked() instanceof Player player
-                && sessions.containsKey(player.getUniqueId())) {
+                && isVisiting(player)) {
             event.setCancelled(true);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onSwapHands(PlayerSwapHandItemsEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())) {
+        if (isVisiting(event.getPlayer())) {
             event.setCancelled(true);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onConsume(PlayerItemConsumeEvent event) {
-        if (sessions.containsKey(event.getPlayer().getUniqueId())) {
+        if (isVisiting(event.getPlayer())) {
             event.setCancelled(true);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onDamage(EntityDamageEvent event) {
-        if (isTutorialWorld(event.getEntity().getWorld())
-                || event.getEntity() instanceof Player player
-                && sessions.containsKey(player.getUniqueId())) {
+        if (isTutorialWorld(event.getEntity().getWorld())) {
             event.setCancelled(true);
         }
     }
@@ -2413,7 +2509,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onFoodLevel(FoodLevelChangeEvent event) {
         if (event.getEntity() instanceof Player player
-                && sessions.containsKey(player.getUniqueId())) {
+                && isTutorialWorld(player.getWorld())) {
             event.setCancelled(true);
             event.setFoodLevel(20);
         }
@@ -2450,6 +2546,7 @@ public final class TutorialManager implements CommandExecutor, Listener {
         TutorialSession session =
                 sessions.get(event.getPlayer().getUniqueId());
         if (session != null
+                && session.entered()
                 && !session.isInternalTeleport()
                 && !event.getPlayer().getWorld()
                 .getUID()
@@ -2478,7 +2575,10 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
             for (Player player : Bukkit.getOnlinePlayers()) {
                 UUID playerId = player.getUniqueId();
-                TutorialPlayerSnapshot snapshot = returnStore.get(playerId);
+                if (!hasPendingReturn(player)) {
+                    continue;
+                }
+                TutorialPlayerSnapshot snapshot = returnStore.get(playerId, markedVisit(player));
                 if (snapshot == null
                         || (!snapshot.worldId().equals(loadedWorldId)
                         && !snapshot.worldName().equals(loadedWorldName))) {
@@ -2497,9 +2597,16 @@ public final class TutorialManager implements CommandExecutor, Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        UUID visitId = markedVisit(player);
+        // À la connexion le marqueur provient du playerdata réellement rechargé.
+        if ((visitId != null || !player.getPersistentDataContainer().has(visitMarkerKey))
+                && returnStore.reconcileLoadedPlayer(player.getUniqueId(), visitId, legacyRestored(player))) {
+            safeSaveReturnStore();
+        }
         Bukkit.getScheduler().runTaskLater(
                 plugin,
-                () -> recoverPlayer(event.getPlayer(), true),
+                () -> recoverPlayer(player, true),
                 1L
         );
     }

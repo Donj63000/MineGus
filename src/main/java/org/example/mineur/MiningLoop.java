@@ -398,6 +398,7 @@ public final class MiningLoop extends BukkitRunnable {
         state.pendingCursor = null;
         state.minerY = miner.getLocation().getY();
 
+        AutomatedMiningContext.synchronizeCommittedBlock(plugin, current, false);
         depositDrops(world, location, drops);
         playBreakEffects(world, location, brokenData, brokenType);
         runDecorationSafely(current);

@@ -83,6 +83,27 @@ class TunnelIteratorTest {
         assertFalse(iterator.hasNext());
     }
 
+    @Test
+    void resumeAtNextLayerKeepsExplicitZeroAsTunnelFloor() {
+        World world = mock(World.class);
+        when(world.getMinHeight()).thenReturn(-64);
+        when(world.getMaxHeight()).thenReturn(320);
+        Block nextLayer = block(world, 4, 1, 7, Material.STONE);
+        Block originalFloor = block(world, 4, 0, 8, Material.STONE);
+        when(world.getBlockAt(4, 1, 7)).thenReturn(nextLayer);
+        when(world.getBlockAt(4, 0, 8)).thenReturn(originalFloor);
+
+        MiningCursor checkpoint = new MiningCursor(new Location(world, 4, 0, 7), 1, 2);
+        checkpoint.height = 3;
+        checkpoint.y = 1;
+        MiningCursor restored = MiningCursor.fromMap(checkpoint.toMap());
+        TunnelIterator iterator = new TunnelIterator(world, restored, restored.height);
+
+        assertEquals(0, restored.minY);
+        assertSame(nextLayer, iterator.next());
+        assertSame(originalFloor, iterator.next());
+    }
+
     private Block block(World world, int x, int y, int z, Material type) {
         Block block = mock(Block.class);
         when(block.getWorld()).thenReturn(world);

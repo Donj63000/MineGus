@@ -193,6 +193,10 @@ public class Mineur implements CommandExecutor, Listener {
         for (String line : buildUsageLines(stopAtY, placementAuto)) {
             player.sendMessage(line);
         }
+        if (isBarrelMasterEnabled()) {
+            player.sendMessage(CMD_PREFIX + ChatColor.GRAY
+                    + "Tonneau maître : sélectionne un tonneau par clic droit avec le bâton avant de terminer la mine.");
+        }
     }
 
     static List<String> buildUsageLines(int stopAtY, boolean placementAuto) {
@@ -363,8 +367,12 @@ public class Mineur implements CommandExecutor, Listener {
         state.cursor = new MiningCursor(base, width, length);
         state.minerY = baseY + 1.0D;
         state.owner = ownerId;
-        state.useBarrelMaster = plugin.getConfig()
-                .getBoolean("mineur.default.use-barrel-master", false);
+        state.useBarrelMaster = isBarrelMasterEnabled();
+        if (state.useBarrelMaster && selection.barrel == null) {
+            player.sendMessage(CMD_PREFIX + ChatColor.YELLOW
+                    + "Clique droit sur le tonneau que tu veux associer à cette mine, avec le sélecteur.");
+            return;
+        }
         state.pattern = getDefaultPattern();
         state.speed = getDefaultSpeed();
         state.chainTunnelAfterQuarry = state.pattern == MiningPattern.QUARRY;
@@ -434,36 +442,52 @@ public class Mineur implements CommandExecutor, Listener {
             return;
         }
 
-        /*
-         * La session n'est validée qu'après une initialisation complète. En cas
-         * d'échec, aucune entrée fantôme ne reste dans sessions.yml.
-         */
+        if (state.pattern == MiningPattern.TUNNEL) {
+            Location tunnelBase = computeNewMineTunnelBase(state, baseY);
+            if (!isTunnelSectionAllowed(
+                    state, tunnelBase, state.tunnelSectionSize, state.tunnelHeight)) {
+                player.sendMessage(CMD_PREFIX + ChatColor.RED
+                        + "Le premier tronçon du tunnel dépasserait une limite de sécurité.");
+                return;
+            }
+            prepareTunnelCursor(state, tunnelBase, state.tunnelSectionSize,
+                    state.tunnelSectionSize, state.tunnelHeight);
+            recordTunnelOriginBounds(state);
+        }
+
+        // J'enregistre le choix avec la mine et je restaure l'ancien choix si la création échoue.
+        UUID previousSelection = selectedSessions.get(ownerId);
         sessions.add(state);
         registerOwnerSession(state, true);
         try {
-            startRuntime(state, true, preparedCabinPlan);
+            startRuntime(state, true, preparedCabinPlan, player, selection.barrel);
         } catch (RuntimeException exception) {
             RuntimeSession failed = runtimes.remove(state.id);
             if (failed != null) {
                 failed.stop(false);
             }
-            rollbackFreshAutomaticStorage(state);
-            cleanupContainerMetadata(state);
             sessions.remove(state);
             unregisterOwnerSession(state);
             selectedSessions.entrySet().removeIf(entry -> Objects.equals(entry.getValue(), state.id));
+            if (previousSelection != null) {
+                setSelectedSession(ownerId, previousSelection);
+            }
             plugin.getLogger().log(Level.SEVERE,
                     "[Mineur] Échec de création de la session " + state.id + ".", exception);
             player.sendMessage(CMD_PREFIX + ChatColor.RED
-                    + "La création du mineur a échoué sans modifier la zone : " + exception.getMessage());
+                    + "La création du mineur a échoué : " + exception.getMessage());
             return;
         }
 
         selections.remove(ownerId);
-        saveAllSessions();
 
-        player.sendMessage(CMD_PREFIX + ChatColor.GREEN
-                + "Mineur lancé pour une zone de " + width + "x" + length + ".");
+        if (state.paused) {
+            player.sendMessage(CMD_PREFIX + ChatColor.YELLOW
+                    + "Mine sauvegardée, mais le mineur n'a pas démarré. Utilise /mineur reprendre.");
+        } else {
+            player.sendMessage(CMD_PREFIX + ChatColor.GREEN
+                    + "Mineur lancé pour une zone de " + width + "x" + length + ".");
+        }
         if (preparedCabinPlan != null) {
             player.sendMessage(CMD_PREFIX + ChatColor.GOLD
                     + "Chevalement construit : plateforme à Y " + preparedCabinPlan.deckY()
@@ -553,7 +577,14 @@ public class Mineur implements CommandExecutor, Listener {
             return;
         }
 
+        MiningSpeed previousSpeed = state.speed;
         state.speed = speed;
+        if (!saveAllSessions()) {
+            state.speed = previousSpeed;
+            player.sendMessage(CMD_PREFIX + ChatColor.RED
+                    + "Impossible de sauvegarder la nouvelle vitesse du mineur.");
+            return;
+        }
         RuntimeSession runtime = runtimeOf(state.id);
         if (runtime != null && !state.paused) {
             try {
@@ -568,9 +599,10 @@ public class Mineur implements CommandExecutor, Listener {
                 player.sendMessage(CMD_PREFIX + ChatColor.RED
                         + "Vitesse enregistrée, mais la session a été mise en pause : "
                         + exception.getMessage());
+                saveAllSessions();
+                return;
             }
         }
-        saveAllSessions();
         player.sendMessage(CMD_PREFIX + ChatColor.GREEN
                 + "Vitesse du mineur réglée sur "
                 + speed.name().toLowerCase(Locale.ROOT) + ".");
@@ -695,13 +727,19 @@ public class Mineur implements CommandExecutor, Listener {
                     proposedHeight
             );
             recordTunnelOriginBounds(state);
-            player.sendMessage(CMD_PREFIX + ChatColor.GRAY + "Direction du tunnel : "
-                    + ChatColor.AQUA + formatDirection(state.tunnelDirection)
-                    + ChatColor.GRAY + ".");
         } else {
             resetVerticalCursorAtDepth(state, currentY);
         }
 
+        if (!saveAllSessions()) {
+            state.pause(MiningSessionState.PauseReason.ERROR);
+            if (runtime != null) {
+                runtime.suspend();
+            }
+            player.sendMessage(CMD_PREFIX + ChatColor.RED
+                    + "Le pattern n'a pas pu être sauvegardé. Mineur en pause.");
+            return;
+        }
         if (runtime != null && !state.paused) {
             try {
                 activateRuntime(runtime);
@@ -715,10 +753,16 @@ public class Mineur implements CommandExecutor, Listener {
                 player.sendMessage(CMD_PREFIX + ChatColor.RED
                         + "Le pattern est enregistré mais la session a été mise en pause : "
                         + exception.getMessage());
+                saveAllSessions();
+                return;
             }
         }
 
-        saveAllSessions();
+        if (pattern == MiningPattern.TUNNEL) {
+            player.sendMessage(CMD_PREFIX + ChatColor.GRAY + "Direction du tunnel : "
+                    + ChatColor.AQUA + formatDirection(state.tunnelDirection)
+                    + ChatColor.GRAY + ".");
+        }
         player.sendMessage(CMD_PREFIX + ChatColor.GREEN
                 + "Pattern défini sur "
                 + pattern.name().toLowerCase(Locale.ROOT) + ".");
@@ -731,6 +775,11 @@ public class Mineur implements CommandExecutor, Listener {
         }
 
         if (state.paused == pause) {
+            if (pause && !saveAllSessions()) {
+                player.sendMessage(CMD_PREFIX + ChatColor.RED
+                        + "Mineur en pause, mais sauvegarde impossible.");
+                return;
+            }
             player.sendMessage(CMD_PREFIX + ChatColor.YELLOW
                     + (pause ? "Ce mineur est déjà en pause." : "Ce mineur est déjà actif."));
             return;
@@ -739,14 +788,36 @@ public class Mineur implements CommandExecutor, Listener {
         RuntimeSession runtime = runtimeOf(state.id);
         if (pause) {
             state.pause(MiningSessionState.PauseReason.MANUAL);
-        } else {
-            state.resume();
-        }
-        if (pause) {
             if (runtime != null) {
                 runtime.suspend();
             }
+            if (!saveAllSessions()) {
+                player.sendMessage(CMD_PREFIX + ChatColor.RED
+                        + "Mineur arrêté pour cette exécution, mais sa pause n'a pas pu être sauvegardée.");
+                return;
+            }
         } else {
+            try {
+                normalizeLoadedState(state);
+            } catch (RuntimeException exception) {
+                player.sendMessage(CMD_PREFIX + ChatColor.RED
+                        + "Reprise impossible : " + exception.getMessage());
+                return;
+            }
+            MiningSessionState blockingSession = findSessionOverlap(state);
+            if (blockingSession != null) {
+                player.sendMessage(CMD_PREFIX + ChatColor.RED
+                        + "Reprise impossible : une autre mine occupe cette zone.");
+                return;
+            }
+            MiningSessionState.PauseReason previousReason = state.pauseReason;
+            state.resume();
+            if (!saveAllSessions()) {
+                state.pause(previousReason);
+                player.sendMessage(CMD_PREFIX + ChatColor.RED
+                        + "Reprise impossible : la sauvegarde du mineur a échoué.");
+                return;
+            }
             try {
                 /*
                  * Une session conservée après une erreur de chargement peut ne
@@ -776,10 +847,11 @@ public class Mineur implements CommandExecutor, Listener {
                         exception);
                 player.sendMessage(CMD_PREFIX + ChatColor.RED
                         + "Reprise impossible : " + exception.getMessage());
+                saveAllSessions();
+                return;
             }
         }
 
-        saveAllSessions();
         player.sendMessage(CMD_PREFIX + (state.paused ? ChatColor.YELLOW : ChatColor.GREEN)
                 + (state.paused ? "Mineur mis en pause." : "Mineur relancé."));
     }
@@ -793,7 +865,10 @@ public class Mineur implements CommandExecutor, Listener {
             player.sendMessage(CMD_PREFIX + ChatColor.RED + "Seul le propriétaire peut arrêter définitivement ce mineur.");
             return;
         }
-        stopSession(state.id, true, player);
+        if (!stopSession(state.id, player)) {
+            player.sendMessage(CMD_PREFIX + ChatColor.RED
+                    + "Arrêt du mineur impossible : la suppression n'a pas été sauvegardée.");
+        }
     }
 
     private void handleInfo(Player player) {
@@ -1048,6 +1123,17 @@ public class Mineur implements CommandExecutor, Listener {
                     ignored -> new Selection()
             );
 
+            if (isBarrelMasterEnabled()
+                    && event.getAction() == Action.RIGHT_CLICK_BLOCK
+                    && clicked.getType() == Material.BARREL) {
+                selection.barrel = clicked;
+                player.sendMessage(CMD_PREFIX + ChatColor.AQUA + "Tonneau sélectionné : " + coords(clicked));
+                if (selection.isComplete()) {
+                    createMineFromSelection(player);
+                }
+                return;
+            }
+
             if (selection.getCorner1() == null) {
                 selection.setCorner1(clicked);
                 player.sendMessage(CMD_PREFIX + ChatColor.AQUA + "Premier coin : " + coords(clicked));
@@ -1158,9 +1244,17 @@ public class Mineur implements CommandExecutor, Listener {
 
         notifyOwner(state.owner, ChatColor.RED + "Un conteneur du mineur a été cassé.");
         if (state.containers.isEmpty()) {
-            notifyOwner(state.owner, ChatColor.RED
-                    + "Tous les stockages ont été détruits : la session est arrêtée.");
-            stopSession(state.id, true, null);
+            if (stopSession(state.id, null)) {
+                notifyOwner(state.owner, ChatColor.RED
+                        + "Tous les stockages ont été détruits : la session est arrêtée.");
+            } else {
+                state.pause(MiningSessionState.PauseReason.SAFETY);
+                if (runtime != null) {
+                    runtime.suspend();
+                }
+                notifyOwner(state.owner, ChatColor.RED
+                        + "Tous les stockages sont détruits et la sauvegarde a échoué. Mineur en pause.");
+            }
             return;
         }
         saveAllSessions();
@@ -2090,33 +2184,7 @@ public class Mineur implements CommandExecutor, Listener {
                     continue;
                 }
 
-                MiningSessionState.StructureBounds persistedStructure = state.structureBounds;
-                MiningSessionState overlap = findOverlappingSession(
-                        state.base.getWorld(),
-                        persistedStructure != null
-                                ? persistedStructure.minX()
-                                : state.base.getBlockX(),
-                        persistedStructure != null
-                                ? persistedStructure.maxX()
-                                : safeRectangleMaximum(state.base.getBlockX(), state.width),
-                        persistedStructure != null
-                                ? persistedStructure.minZ()
-                                : state.base.getBlockZ(),
-                        persistedStructure != null
-                                ? persistedStructure.maxZ()
-                                : safeRectangleMaximum(state.base.getBlockZ(), state.length),
-                        persistedStructure != null ? 1 : 3
-                );
-                if (overlap == null && state.cursor != null) {
-                    overlap = findOverlappingSession(
-                            state.base.getWorld(),
-                            state.cursor.minX,
-                            safeRectangleMaximum(state.cursor.minX, state.cursor.width),
-                            state.cursor.minZ,
-                            safeRectangleMaximum(state.cursor.minZ, state.cursor.length),
-                            3
-                    );
-                }
+                MiningSessionState overlap = findSessionOverlap(state);
                 if (overlap != null) {
                     state.pause(MiningSessionState.PauseReason.SAFETY);
                     plugin.getLogger().warning("[Mineur] Session " + state.id
@@ -2168,12 +2236,14 @@ public class Mineur implements CommandExecutor, Listener {
     }
 
     private void startRuntime(MiningSessionState state, boolean freshlyCreated) {
-        startRuntime(state, freshlyCreated, null);
+        startRuntime(state, freshlyCreated, null, null, null);
     }
 
     private void startRuntime(MiningSessionState state,
                               boolean freshlyCreated,
-                              MineCabinBuilder.Plan preparedCabinPlan) {
+                              MineCabinBuilder.Plan preparedCabinPlan,
+                              Player creator,
+                              Block selectedBarrel) {
         normalizeLoadedState(state);
 
         RuntimeSession previous = runtimes.remove(state.id);
@@ -2195,21 +2265,16 @@ public class Mineur implements CommandExecutor, Listener {
 
             boolean allowBlockPlacement = allowMinerBlockPlacement();
 
-            ensureContainers(state, runtime, freshlyCreated, preparedCabinPlan);
+            ensureContainers(state, runtime, freshlyCreated, preparedCabinPlan, creator, selectedBarrel);
             runtime.router = createInventoryRouter(runtime);
             runtime.decoration = shouldUseQuarryDecoration(state)
                     ? new DecorationDelegate(state)
                     : null;
 
-            if (state.paused) {
+            if (freshlyCreated) {
+                requireSavedSessions("La nouvelle mine n'a pas pu être sauvegardée.");
                 runtime.commitFreshConstruction();
-                if (runtime.decoration != null) {
-                    runtime.decoration.synchronizeToCursor();
-                }
-                runtime.suspend();
-                return;
             }
-            activateRuntime(runtime);
 
             /*
              * L'ancien cadre de pierre reste disponible comme repli lorsque la
@@ -2220,11 +2285,32 @@ public class Mineur implements CommandExecutor, Listener {
                     && state.structureVersion < MineCabinBuilder.FIRST_STRUCTURE_VERSION
                     && allowBlockPlacement
                     && state.pattern == MiningPattern.QUARRY) {
-                ensureFrame(state);
+                try {
+                    ensureFrame(state);
+                } catch (RuntimeException exception) {
+                    plugin.getLogger().log(Level.WARNING,
+                            "[Mineur] Le cadre secondaire de la mine n'a pas pu être construit.", exception);
+                }
             }
-            runtime.commitFreshConstruction();
-            if (runtime.decoration != null) {
-                runtime.decoration.synchronizeToCursor();
+            if (state.paused) {
+                if (runtime.decoration != null) {
+                    runtime.decoration.synchronizeToCursor();
+                }
+                runtime.suspend();
+                return;
+            }
+            try {
+                activateRuntime(runtime);
+            } catch (RuntimeException exception) {
+                if (!freshlyCreated) {
+                    throw exception;
+                }
+                state.pause(MiningSessionState.PauseReason.ERROR);
+                runtime.suspend();
+                saveAllSessions();
+                plugin.getLogger().log(Level.WARNING,
+                        "[Mineur] Création sauvegardée, mais le mineur est en pause après un échec de démarrage.",
+                        exception);
             }
         } catch (RuntimeException exception) {
             runtime.rollbackFreshConstruction();
@@ -2822,7 +2908,9 @@ public class Mineur implements CommandExecutor, Listener {
     private void ensureContainers(MiningSessionState state,
                                   RuntimeSession runtime,
                                   boolean freshlyCreated,
-                                  MineCabinBuilder.Plan preparedCabinPlan) {
+                                  MineCabinBuilder.Plan preparedCabinPlan,
+                                  Player creator,
+                                  Block selectedBarrel) {
         runtime.containerLocations.clear();
         World world = state.base != null ? state.base.getWorld() : null;
         if (world == null) {
@@ -2849,13 +2937,10 @@ public class Mineur implements CommandExecutor, Listener {
             }
             applyStructureMetadata(state, plan);
 
-            Player constructionActor = state.owner != null
-                    ? Bukkit.getPlayer(state.owner)
-                    : null;
             MineCabinBuilder.BuildResult construction = cabinBuilder.build(
                     world,
                     plan,
-                    constructionActor,
+                    creator,
                     fireStructureProtectionEvents()
             );
             runtime.freshConstruction = construction;
@@ -2895,107 +2980,76 @@ public class Mineur implements CommandExecutor, Listener {
                 }
             }
 
-            List<Block> created = new ArrayList<>();
-            try {
-                for (Location location : storage) {
-                    Block block = location.getBlock();
-                    block.setType(Material.CHEST, false);
-                    created.add(block);
-                    registerContainer(state, runtime, block);
+            for (Location location : storage) {
+                Block block = location.getBlock();
+                if (!isSafeAutomaticStorageLocation(location)) {
+                    throw new IllegalStateException("Emplacement de coffre modifié en " + coords(block) + ".");
                 }
-            } catch (RuntimeException exception) {
-                /*
-                 * Une erreur au milieu de la création ne doit laisser ni coffre
-                 * gratuit ni métadonnée orpheline dans le monde.
-                 */
-                for (Block block : created) {
-                    /*
-                     * Tous ces emplacements étaient AIR et sont modifiés sur le
-                     * thread principal dans cette transaction. Même si
-                     * registerContainer échoue avant d'écrire le PDC, le coffre
-                     * créé ici doit donc être retiré.
-                     */
-                    if (block.getState() instanceof Container container
-                            && containerBelongsTo(container, state)) {
-                        removeContainerMetadata(block, state);
-                    }
-                    if (block.getType() == Material.CHEST) {
-                        block.setType(Material.AIR, false);
-                    }
+                BlockState snapshot = block.getState();
+                runtime.freshStorageSnapshots.add(snapshot);
+                block.setType(Material.CHEST, false);
+                if (fireStructureProtectionEvents()
+                        && !allowsStoragePlacement(creator, block, snapshot)) {
+                    throw new IllegalStateException("La protection interdit la pose du coffre en "
+                            + coords(block) + ".");
                 }
-                state.containers.clear();
-                runtime.containerLocations.clear();
-                throw exception;
+                if (block.getType() != Material.CHEST) {
+                    throw new IllegalStateException("Le coffre a changé pendant sa pose en " + coords(block) + ".");
+                }
+                registerContainer(state, runtime, block);
             }
 
             state.waitingStorage = runtime.containerLocations.isEmpty();
             return;
         }
 
+        validateSelectedBarrel(state, creator, selectedBarrel);
+        runtime.freshStorageSnapshots.add(selectedBarrel.getState());
+        registerContainer(state, runtime, selectedBarrel);
+        state.waitingStorage = false;
+    }
+
+    private boolean allowsStoragePlacement(Player creator, Block block, BlockState replaced) {
+        if (creator == null) {
+            return false;
+        }
+        BlockPlaceEvent event = new BlockPlaceEvent(
+                block, replaced, findShaftPlacedAgainst(block),
+                new ItemStack(Material.CHEST, 1), creator, true, EquipmentSlot.HAND);
+        return AutomatedMiningContext.call(() -> {
+            plugin.getServer().getPluginManager().callEvent(event);
+            return !event.isCancelled() && event.canBuild();
+        });
+    }
+
+    private void validateSelectedBarrel(MiningSessionState state, Player creator, Block barrel) {
         int radius = Math.max(1, Math.min(16,
                 plugin.getConfig().getInt("mineur.storage.barrel-search-radius", 6)));
         int verticalRadius = Math.max(0, Math.min(8,
                 plugin.getConfig().getInt("mineur.storage.barrel-search-height", 2)));
-        int baseX = state.base.getBlockX();
-        int baseY = state.base.getBlockY();
-        int baseZ = state.base.getBlockZ();
-        List<Block> candidates = new ArrayList<>();
-
-        int minY = Math.max(effectiveWorldMinHeight(world), baseY - verticalRadius);
-        int maxY = Math.min(effectiveWorldMaxHeight(world) - 1, baseY + verticalRadius);
-        for (int x = baseX - radius; x <= baseX + radius; x++) {
-            for (int y = minY; y <= maxY; y++) {
-                for (int z = baseZ - radius; z <= baseZ + radius; z++) {
-                    Block block = world.getBlockAt(x, y, z);
-                    if (block.getType() == Material.BARREL
-                            && canClaimContainer(block, state)) {
-                        candidates.add(block);
-                    }
-                }
-            }
+        if (creator == null || barrel == null
+                || !state.worldUid.equals(barrel.getWorld().getUID())
+                || Math.abs((long) barrel.getX() - state.base.getBlockX()) > radius
+                || Math.abs((long) barrel.getY() - state.base.getBlockY()) > verticalRadius
+                || Math.abs((long) barrel.getZ() - state.base.getBlockZ()) > radius
+                || !isInsideWorldBorder(barrel.getLocation())
+                || !isStorageCoordinateNearBase(state, barrel.getLocation().toVector())
+                || barrel.getType() != Material.BARREL
+                || !canClaimContainer(barrel, state)) {
+            throw new IllegalStateException("Choisis un tonneau libre et proche du premier coin de la mine.");
         }
 
-        /*
-         * Le tonneau le plus proche est choisi en premier et le nombre total
-         * est borné. L'ancien code pouvait revendiquer des milliers de tonneaux
-         * et faire exploser le coût de chaque dépôt.
-         */
-        candidates.sort((first, second) -> {
-            long firstDistance = squaredDistance(first, baseX, baseY, baseZ);
-            long secondDistance = squaredDistance(second, baseX, baseY, baseZ);
-            int distanceOrder = Long.compare(firstDistance, secondDistance);
-            if (distanceOrder != 0) {
-                return distanceOrder;
-            }
-            int xOrder = Integer.compare(first.getX(), second.getX());
-            if (xOrder != 0) {
-                return xOrder;
-            }
-            int yOrder = Integer.compare(first.getY(), second.getY());
-            return yOrder != 0 ? yOrder : Integer.compare(first.getZ(), second.getZ());
+        // Associer le tonneau change qui peut l'ouvrir : une simple consultation ne suffit pas.
+        BlockBreakEvent event = new BlockBreakEvent(barrel, creator);
+        event.setDropItems(false);
+        event.setExpToDrop(0);
+        boolean allowed = AutomatedMiningContext.call(() -> {
+            plugin.getServer().getPluginManager().callEvent(event);
+            return !event.isCancelled();
         });
-
-        int maximum = getMaximumStorageContainers();
-        for (Block candidate : candidates) {
-            if (runtime.containerLocations.size() >= maximum) {
-                break;
-            }
-            registerContainer(state, runtime, candidate);
+        if (!allowed || barrel.getType() != Material.BARREL || !canClaimContainer(barrel, state)) {
+            throw new IllegalStateException("Tu n'as pas le droit d'associer ce tonneau à ta mine.");
         }
-
-        if (runtime.containerLocations.isEmpty()) {
-            state.waitingStorage = true;
-            throw new IllegalStateException(
-                    "Aucun tonneau libre n'a été trouvé autour de la sélection.");
-        }
-        state.waitingStorage = false;
-    }
-
-    private long squaredDistance(Block block, int x, int y, int z) {
-        long dx = (long) block.getX() - x;
-        long dy = (long) block.getY() - y;
-        long dz = (long) block.getZ() - z;
-        return dx * dx + dy * dy + dz * dz;
     }
 
     private void restorePersistedContainers(MiningSessionState state,
@@ -3011,10 +3065,7 @@ public class Mineur implements CommandExecutor, Listener {
          * cabanes respectent toujours la limite courante ; une cabane persistée
          * restaure, elle, ses cibles historiques bornées à 256 blocs.
          */
-        int maximum = getMaximumStorageContainers();
-        if (state.structureVersion >= MineCabinBuilder.FIRST_STRUCTURE_VERSION) {
-            maximum = Math.max(maximum, Math.min(256, persisted.size()));
-        }
+        int maximum = getRestoredStorageLimit(state);
 
         for (Vector vector : persisted) {
             if (state.containers.size() >= maximum) {
@@ -3232,7 +3283,9 @@ public class Mineur implements CommandExecutor, Listener {
         PersistentDataContainer data = container.getPersistentDataContainer();
         data.set(containerOwnerKey, PersistentDataType.STRING, state.owner.toString());
         data.set(containerSessionKey, PersistentDataType.STRING, state.id.toString());
-        container.update(true, false);
+        if (!container.update(true, false)) {
+            throw new IllegalStateException("Impossible de signer le stockage " + coords(block) + ".");
+        }
     }
 
     /**
@@ -3325,40 +3378,6 @@ public class Mineur implements CommandExecutor, Listener {
                     state
             );
         }
-    }
-
-    /**
-     * Annule uniquement les coffres automatiques créés pendant une
-     * initialisation qui a échoué. Les tonneaux du joueur ne sont jamais
-     * supprimés et un bloc qui n'est plus marqué par la session est laissé tel
-     * quel.
-     */
-    private void rollbackFreshAutomaticStorage(MiningSessionState state) {
-        if (state == null
-                || state.useBarrelMaster
-                || state.id == null
-                || state.base == null
-                || state.base.getWorld() == null) {
-            return;
-        }
-
-        World world = state.base.getWorld();
-        for (Vector vector : new ArrayList<>(state.containers)) {
-            if (vector == null || !isStorageCoordinateNearBase(state, vector)) {
-                continue;
-            }
-            Block block = world.getBlockAt(
-                    vector.getBlockX(),
-                    vector.getBlockY(),
-                    vector.getBlockZ()
-            );
-            if (block.getState() instanceof Container container
-                    && containerBelongsTo(container, state)) {
-                removeContainerMetadata(block, state);
-                block.setType(Material.AIR, false);
-            }
-        }
-        state.containers.clear();
     }
 
     /**
@@ -3945,8 +3964,10 @@ public class Mineur implements CommandExecutor, Listener {
                     return;
                 }
 
+                if (!stopSession(state.id, null)) {
+                    throw new IllegalStateException("La fin de la mine n'a pas pu être sauvegardée.");
+                }
                 notifyOwner(state.owner, ChatColor.GREEN + "Le mineur a terminé son chantier.");
-                stopSession(state.id, true, null);
             } catch (RuntimeException exception) {
                 /*
                  * Les transitions de tronçon chargent des chunks, déplacent le
@@ -4073,7 +4094,7 @@ public class Mineur implements CommandExecutor, Listener {
         prepareTunnelCursor(state, tunnelBase, roomWidth, roomLength, roomHeight);
         recordTunnelOriginBounds(state);
         state.minerY = tunnelY + 1.0D;
-        saveAllSessions();
+        requireSavedSessions("Le premier tronçon du tunnel n'a pas pu être sauvegardé.");
         return true;
     }
 
@@ -4097,7 +4118,7 @@ public class Mineur implements CommandExecutor, Listener {
         if (state.maxTunnelSections > 0 && completedSections >= state.maxTunnelSections) {
             state.tunnelSectionsMined = completedSections;
             state.infiniteTunnel = false;
-            saveAllSessions();
+            requireSavedSessions("La limite du tunnel n'a pas pu être sauvegardée.");
             return false;
         }
 
@@ -4144,7 +4165,7 @@ public class Mineur implements CommandExecutor, Listener {
         );
         if (!isTunnelSectionAllowed(state, newBase, section, height)) {
             state.infiniteTunnel = false;
-            saveAllSessions();
+            requireSavedSessions("L'arrêt du tunnel n'a pas pu être sauvegardé.");
             notifyOwner(state.owner, ChatColor.YELLOW
                     + "Tunnel arrêté avant une limite de sécurité, la bordure, "
                     + "une autre mine ou la distance maximale.");
@@ -4154,36 +4175,56 @@ public class Mineur implements CommandExecutor, Listener {
         state.tunnelSectionsMined = completedSections;
         prepareTunnelCursor(state, newBase, section, section, height);
         state.tunnelArrivalRoom = false;
-        saveAllSessions();
+        requireSavedSessions("Le nouveau tronçon du tunnel n'a pas pu être sauvegardé.");
         return true;
     }
 
-    private void stopSession(UUID sessionId, boolean removeState, Player issuer) {
-        MiningSessionState state = findSessionById(sessionId);
-        RuntimeSession runtime = runtimes.remove(sessionId);
-
-        if (removeState && state != null) {
-            cleanupContainerMetadata(state);
+    private void requireSavedSessions(String errorMessage) {
+        if (!saveAllSessions()) {
+            throw new IllegalStateException(errorMessage);
         }
+    }
+
+    private boolean stopSession(UUID sessionId, Player issuer) {
+        MiningSessionState state = findSessionById(sessionId);
+        if (state == null) {
+            return false;
+        }
+        int index = sessions.indexOf(state);
+        sessions.remove(index);
+        boolean saved = false;
+        try {
+            saved = saveAllSessions();
+        } finally {
+            if (!saved) {
+                sessions.add(index, state);
+            }
+        }
+        if (!saved) {
+            return false;
+        }
+
+        try {
+            cleanupContainerMetadata(state);
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.WARNING,
+                    "[Mineur] Impossible de retirer certaines signatures du stockage arrêté.", exception);
+        }
+
+        unregisterOwnerSession(state);
+        selectedSessions.entrySet().removeIf(
+                entry -> Objects.equals(entry.getValue(), state.id)
+        );
+        RuntimeSession runtime = runtimes.remove(sessionId);
         if (runtime != null) {
             runtime.stop(false);
         }
 
-        if (state != null) {
-            if (removeState) {
-                sessions.remove(state);
-            }
-            unregisterOwnerSession(state);
-            selectedSessions.entrySet().removeIf(
-                    entry -> Objects.equals(entry.getValue(), state.id)
-            );
-        }
-
-        saveAllSessions();
         if (issuer != null) {
             issuer.sendMessage(CMD_PREFIX + ChatColor.YELLOW
                     + "Session arrêtée. Le stockage et les constructions restent en place.");
         }
+        return true;
     }
 
     private boolean isWorldAllowed(World world) {
@@ -4398,9 +4439,6 @@ public class Mineur implements CommandExecutor, Listener {
                 );
             }
 
-            if (cursor.minY == 0 && cursor.y != 0) {
-                cursor.minY = cursor.y;
-            }
             cursor.minY = clampY(world, cursor.minY);
             int availableHeight = Math.max(
                     1,
@@ -4485,7 +4523,7 @@ public class Mineur implements CommandExecutor, Listener {
                                           World world) {
         List<Vector> valid = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        int maximum = getMaximumStorageContainers();
+        int maximum = getRestoredStorageLimit(state);
 
         for (Vector vector : state.containers) {
             if (vector == null
@@ -4520,6 +4558,12 @@ public class Mineur implements CommandExecutor, Listener {
 
         state.containers.clear();
         state.containers.addAll(valid);
+    }
+
+    private int getRestoredStorageLimit(MiningSessionState state) {
+        return state.structureVersion >= MineCabinBuilder.FIRST_STRUCTURE_VERSION
+                ? 256
+                : getMaximumStorageContainers();
     }
 
     private boolean isRectangleInsideWorldBorder(World world,
@@ -4606,6 +4650,10 @@ public class Mineur implements CommandExecutor, Listener {
         return plugin.getConfig().getBoolean("mineur.structure.enabled", true);
     }
 
+    private boolean isBarrelMasterEnabled() {
+        return plugin.getConfig().getBoolean("mineur.default.use-barrel-master", false);
+    }
+
     private boolean fireStructureProtectionEvents() {
         return plugin.getConfig().getBoolean(
                 "mineur.structure.fire-protection-events",
@@ -4674,6 +4722,31 @@ public class Mineur implements CommandExecutor, Listener {
             return false;
         }
         return (long) width * length <= getMaximumMineArea();
+    }
+
+    private MiningSessionState findSessionOverlap(MiningSessionState state) {
+        if (state.base == null) {
+            return null;
+        }
+        World world = state.base.getWorld();
+        MiningSessionState.StructureBounds structure = state.structureBounds;
+        MiningSessionState overlap;
+        if (structure == null) {
+            overlap = findOverlappingSession(world,
+                    state.base.getBlockX(), safeRectangleMaximum(state.base.getBlockX(), state.width),
+                    state.base.getBlockZ(), safeRectangleMaximum(state.base.getBlockZ(), state.length),
+                    3, state.id);
+        } else {
+            overlap = findOverlappingSession(world,
+                    structure.minX(), structure.maxX(), structure.minZ(), structure.maxZ(), 1, state.id);
+        }
+        if (overlap != null || state.pattern != MiningPattern.TUNNEL || state.cursor == null) {
+            return overlap;
+        }
+        MiningCursor cursor = state.cursor;
+        return findOverlappingSession(world,
+                cursor.minX, safeRectangleMaximum(cursor.minX, cursor.width),
+                cursor.minZ, safeRectangleMaximum(cursor.minZ, cursor.length), 3, state.id);
     }
 
     private MiningSessionState findOverlappingSession(World world,
@@ -4830,6 +4903,25 @@ public class Mineur implements CommandExecutor, Listener {
                 sectionSize,
                 state.tunnelDirection
         );
+    }
+
+    private Location computeNewMineTunnelBase(MiningSessionState state, int y) {
+        Location adjacent = computeAdjacentTunnelBase(state, y, state.tunnelSectionSize, state.tunnelDirection);
+        MiningSessionState.StructureBounds structure = state.structureBounds;
+        if (structure == null || y > structure.maxY() || (long) y + state.tunnelHeight - 1 < structure.minY()) {
+            return adjacent;
+        }
+        // À la surface, le tronçon doit commencer après les fondations du chevalement.
+        switch (state.tunnelDirection) {
+            case NORTH -> adjacent.setZ(Math.min(adjacent.getBlockZ(),
+                    (long) structure.minZ() - state.tunnelSectionSize));
+            case SOUTH -> adjacent.setZ(Math.max(adjacent.getBlockZ(), (long) structure.maxZ() + 1));
+            case WEST -> adjacent.setX(Math.min(adjacent.getBlockX(),
+                    (long) structure.minX() - state.tunnelSectionSize));
+            case EAST -> adjacent.setX(Math.max(adjacent.getBlockX(), (long) structure.maxX() + 1));
+            default -> throw new IllegalStateException("Direction de tunnel non cardinale.");
+        }
+        return adjacent;
     }
 
     private Set<Long> collectRequiredChunkKeys(MiningSessionState state,
@@ -6111,6 +6203,7 @@ public class Mineur implements CommandExecutor, Listener {
             throw exception;
         }
 
+        AutomatedMiningContext.synchronizeCommittedBlock(plugin, target, true);
         depositTunnelDrops(runtime, target.getLocation(), drops);
         return TunnelMutationResult.APPLIED;
     }
@@ -6142,11 +6235,14 @@ public class Mineur implements CommandExecutor, Listener {
             } else {
                 target.setType(Material.AIR, false);
             }
-            return TunnelMutationResult.APPLIED;
         } catch (RuntimeException exception) {
             restoreTunnelSnapshot(snapshot, target);
             throw exception;
         }
+        if (target.getType().isAir()) {
+            AutomatedMiningContext.synchronizeCommittedBlock(plugin, target, false);
+        }
+        return TunnelMutationResult.APPLIED;
     }
 
     private TunnelMutationResult removePreviousTunnelFrontier(
@@ -6191,11 +6287,12 @@ public class Mineur implements CommandExecutor, Listener {
         try {
             target.setType(Material.AIR, false);
             depositTunnelDrops(runtime, target.getLocation(), drops);
-            return TunnelMutationResult.APPLIED;
         } catch (RuntimeException exception) {
             restoreTunnelSnapshot(snapshot, target);
             throw exception;
         }
+        AutomatedMiningContext.synchronizeCommittedBlock(plugin, target, false);
+        return TunnelMutationResult.APPLIED;
     }
 
     private MiningLoop.BreakPermissionResult evaluateTunnelBreak(
@@ -6596,6 +6693,9 @@ public class Mineur implements CommandExecutor, Listener {
             return TunnelMutationResult.APPLIED;
         }
         if (isFluidBlock(target)) {
+            if (!isTunnelFluidsEnabled()) {
+                return TunnelMutationResult.SKIPPED;
+            }
             runtime.tunnelInfrastructure = null;
             return TunnelMutationResult.RETRY_LATER;
         }
@@ -6626,11 +6726,12 @@ public class Mineur implements CommandExecutor, Listener {
                 restoreTunnelSnapshot(snapshot, target);
                 return TunnelMutationResult.DENIED;
             }
-            return TunnelMutationResult.APPLIED;
         } catch (RuntimeException exception) {
             restoreTunnelSnapshot(snapshot, target);
             throw exception;
         }
+        AutomatedMiningContext.synchronizeCommittedBlock(plugin, target, true);
+        return TunnelMutationResult.APPLIED;
     }
 
     private boolean isTunnelPlacementSpaceAvailable(RuntimeSession runtime,
@@ -6956,9 +7057,6 @@ public class Mineur implements CommandExecutor, Listener {
     private void ensureTunnelCursorDefaults(MiningCursor cursor, int height) {
         int safeHeight = Math.max(1, height);
         cursor.height = safeHeight;
-        if (cursor.minY == 0 && cursor.y != 0) {
-            cursor.minY = cursor.y;
-        }
         if (cursor.y < cursor.minY || cursor.y >= cursor.minY + safeHeight) {
             cursor.y = cursor.minY;
         }
@@ -7136,6 +7234,7 @@ public class Mineur implements CommandExecutor, Listener {
                 restoreShaftSnapshot(replacedState, target);
                 return false;
             }
+            AutomatedMiningContext.synchronizeCommittedBlock(plugin, target, true);
             return true;
         } catch (RuntimeException exception) {
             restoreShaftSnapshot(replacedState, target);
@@ -7255,6 +7354,7 @@ public class Mineur implements CommandExecutor, Listener {
     private static class Selection {
         private Block corner1;
         private Block corner2;
+        private Block barrel;
 
         public Block getCorner1() {
             return corner1;
@@ -7363,6 +7463,7 @@ public class Mineur implements CommandExecutor, Listener {
         private boolean tunnelCompletionPending;
         private Hologram storageHologram;
         private MineCabinBuilder.BuildResult freshConstruction;
+        private final List<BlockState> freshStorageSnapshots = new ArrayList<>();
         /**
          * Compteur uniquement destiné à limiter les journaux lors d'un
          * environnement temporairement impossible à restaurer.
@@ -7419,26 +7520,33 @@ public class Mineur implements CommandExecutor, Listener {
         }
 
         void commitFreshConstruction() {
-            if (freshConstruction == null) {
-                return;
+            if (freshConstruction != null) {
+                freshConstruction.commit();
+                freshConstruction = null;
             }
-            freshConstruction.commit();
-            freshConstruction = null;
+            if (!state.useBarrelMaster) {
+                for (BlockState snapshot : freshStorageSnapshots) {
+                    AutomatedMiningContext.synchronizeCommittedBlock(plugin, snapshot.getBlock(), true);
+                }
+            }
+            freshStorageSnapshots.clear();
         }
 
         void rollbackFreshConstruction() {
-            if (freshConstruction == null) {
+            if (freshConstruction == null && freshStorageSnapshots.isEmpty()) {
                 return;
             }
 
-            /*
-             * Les PDC sont retirés avant de remettre les snapshots à leur état
-             * initial. Cela évite de conserver une moitié de coffre signée si
-             * une restauration de bloc venait elle-même à échouer.
-             */
-            cleanupContainerMetadata(state);
-            freshConstruction.rollback();
-            freshConstruction = null;
+            if (freshConstruction != null) {
+                cleanupContainerMetadata(state);
+                freshConstruction.rollback();
+                freshConstruction = null;
+            }
+            // Je restaure aussi le coffre refusé et les métadonnées initiales du tonneau.
+            for (BlockState snapshot : freshStorageSnapshots.reversed()) {
+                restoreShaftSnapshot(snapshot, snapshot.getBlock());
+            }
+            freshStorageSnapshots.clear();
             state.containers.clear();
             containerLocations.clear();
             state.structureVersion = 0;

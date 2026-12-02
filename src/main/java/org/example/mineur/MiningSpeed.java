@@ -16,8 +16,8 @@ public enum MiningSpeed {
 
     public double progressPerTick(double miningSpeedMultiplier) {
         double safeMultiplier = Double.isFinite(miningSpeedMultiplier)
-                ? Math.max(0.01D, miningSpeedMultiplier)
+                ? miningSpeedMultiplier
                 : 1.0D;
-        return safeMultiplier / ticksPerStage;
+        return Math.max(0.01D, safeMultiplier / ticksPerStage);
     }
 }

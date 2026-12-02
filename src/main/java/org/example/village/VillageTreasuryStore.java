@@ -272,7 +272,7 @@ public final class VillageTreasuryStore {
         List<VillageTreasury.BlockPoint> doors = parsePointList(
                 section.get("doors"),
                 "doors",
-                1,
+                0,
                 MAX_DOORS
         );
 

@@ -51,14 +51,17 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -75,7 +78,7 @@ class RoyalGuardManagerTest {
 
     @BeforeEach
     void setUp() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         plugin = MockBukkit.load(MinePlugin.class);
         guardFactory = new GuardFactoryStub();
         // Ici, je remplace les appels Paper non simulés par MockBukkit dans les tests unitaires.
@@ -422,6 +425,8 @@ class RoyalGuardManagerTest {
     @Test
     void fallbackAwarenessScanDetectsAMobTargetInjectedWithoutTargetEvent() {
         GuardFixture fixture = new GuardFixture();
+        trackGuardTarget(fixture.first.guard);
+        trackGuardTarget(fixture.second.guard);
         manager.onCommand(fixture.owner, null, "garde", new String[0]);
         Mob threat = mob(fixture.world);
         when(threat.getTarget()).thenReturn(fixture.owner);
@@ -437,6 +442,8 @@ class RoyalGuardManagerTest {
     @Test
     void oneMalformedNearbyEntityCannotHideAValidProactiveThreat() {
         GuardFixture fixture = new GuardFixture();
+        trackGuardTarget(fixture.first.guard);
+        trackGuardTarget(fixture.second.guard);
         manager.onCommand(fixture.owner, null, "garde", new String[0]);
 
         Entity malformed = mock(Entity.class);
@@ -451,6 +458,7 @@ class RoyalGuardManagerTest {
 
         manager.followActiveSquads();
 
+        verify(malformed).getLocation();
         verify(fixture.first.guard).setTarget(validThreat);
         verify(fixture.second.guard).setTarget(validThreat);
     }
@@ -1123,8 +1131,10 @@ class RoyalGuardManagerTest {
         plugin.getConfig().set("garde.formation-rear-distance", 8.0D);
         manager.onCommand(fixture.owner, null, "garde", new String[0]);
 
-        when(fixture.first.guard.getLocation()).thenReturn(manager.getFormationTarget(fixture.owner, 0));
-        when(fixture.second.guard.getLocation()).thenReturn(manager.getFormationTarget(fixture.owner, 1));
+        Location firstAnchor = manager.getFormationTarget(fixture.owner, 0);
+        Location secondAnchor = manager.getFormationTarget(fixture.owner, 1);
+        when(fixture.first.guard.getLocation()).thenReturn(firstAnchor);
+        when(fixture.second.guard.getLocation()).thenReturn(secondAnchor);
         clearInvocations(fixture.first.guard, fixture.second.guard);
 
         manager.followActiveSquads();
@@ -1142,8 +1152,10 @@ class RoyalGuardManagerTest {
                 (owner, slot) -> owner.getLocation().clone().add(slot == 0 ? 2.0D : -2.0D, 0.0D, 0.0D));
         manager.onCommand(fixture.owner, null, "garde", new String[0]);
 
-        when(fixture.first.guard.getLocation()).thenReturn(manager.getFormationTarget(fixture.owner, 0));
-        when(fixture.second.guard.getLocation()).thenReturn(manager.getFormationTarget(fixture.owner, 1));
+        Location firstAnchor = manager.getFormationTarget(fixture.owner, 0);
+        Location secondAnchor = manager.getFormationTarget(fixture.owner, 1);
+        when(fixture.first.guard.getLocation()).thenReturn(firstAnchor);
+        when(fixture.second.guard.getLocation()).thenReturn(secondAnchor);
 
         manager.followActiveSquads();
 
@@ -1176,7 +1188,8 @@ class RoyalGuardManagerTest {
     void aGuardOverlappingTheOwnerIsImmediatelyRecalledToASafeSide() {
         GuardFixture fixture = new GuardFixture();
         manager.onCommand(fixture.owner, null, "garde", new String[0]);
-        when(fixture.first.guard.getLocation()).thenReturn(fixture.owner.getLocation().clone());
+        Location ownerLocation = fixture.owner.getLocation().clone();
+        when(fixture.first.guard.getLocation()).thenReturn(ownerLocation);
 
         manager.followActiveSquads();
 
@@ -1186,6 +1199,7 @@ class RoyalGuardManagerTest {
     @Test
     void combatUsesTheWiderLeashAndDoesNotRecallAGuardBeforeItFinishesItsTarget() {
         GuardFixture fixture = new GuardFixture();
+        trackGuardTarget(fixture.first.guard);
         manager.onCommand(fixture.owner, null, "garde", new String[0]);
         LivingEntity target = livingEntity(fixture.world);
         when(target.getLocation()).thenReturn(new Location(fixture.world, 47.0D, 64.0D, 0.0D));
@@ -1194,6 +1208,7 @@ class RoyalGuardManagerTest {
         when(ownerAttack.getEntity()).thenReturn(target);
         when(ownerAttack.getDamager()).thenReturn(fixture.owner);
         manager.onOwnerAttacks(ownerAttack);
+        assertSame(target, fixture.first.guard.getTarget());
 
         // Le garde a légèrement dépassé la cible pour la contourner : la marge de combat
         // doit éviter un rappel/poursuite en boucle au bord exact des 48 blocs.
@@ -1204,7 +1219,18 @@ class RoyalGuardManagerTest {
         manager.followActiveSquads();
 
         verify(fixture.first.guard, never()).teleport(any(Location.class));
-        verify(fixture.first.guard).setTarget(target);
+        verify(fixture.first.guard, never()).setTarget(any());
+        assertSame(target, fixture.first.guard.getTarget());
+    }
+
+    private static void trackGuardTarget(Husk guard) {
+        // Comme sur Paper, getTarget relit la dernière cible confiée au garde.
+        AtomicReference<LivingEntity> target = new AtomicReference<>();
+        when(guard.getTarget()).thenAnswer(invocation -> target.get());
+        doAnswer(invocation -> {
+            target.set(invocation.getArgument(0));
+            return null;
+        }).when(guard).setTarget(any());
     }
 
     @Test

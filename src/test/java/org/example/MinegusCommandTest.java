@@ -89,7 +89,7 @@ class MinegusCommandTest {
 
     @Test
     void pluginYmlRegistersGuardCommandAndLeavesMinegusPublic() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
 
         assertNotNull(plugin.getCommand("minegus"));

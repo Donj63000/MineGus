@@ -13,6 +13,7 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.*;
 import org.bukkit.event.world.EntitiesLoadEvent;
+import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.entity.CreatureSpawnEvent;
 import org.bukkit.event.EventHandler;
@@ -90,8 +91,7 @@ public final class Foret implements CommandExecutor, Listener {
     private final List<ForestSession> sessions = new ArrayList<>();
 
     /* persistance */
-    private final File forestsFile;
-    private final YamlConfiguration forestsYaml;
+    private final SessionYamlStore forests;
     private final File forestersFile;
     private final YamlConfiguration forestersYaml;
 
@@ -111,10 +111,10 @@ public final class Foret implements CommandExecutor, Listener {
         Bukkit.getPluginManager().registerEvents(this, plugin);
 
         plugin.getDataFolder().mkdirs();
-        forestsFile = new File(plugin.getDataFolder(), "forests.yml");
-        forestsYaml = YamlConfiguration.loadConfiguration(forestsFile);
+        File forestsFile = new File(plugin.getDataFolder(), "forests.yml");
+        forests = new SessionYamlStore(forestsFile, "forests", plugin.getLogger());
         forestersFile = new File(plugin.getDataFolder(), "foresters.yml");
-        forestersYaml = YamlConfiguration.loadConfiguration(forestersFile);
+        forestersYaml = YamlFiles.loadForUpdate(forestersFile, plugin.getLogger(), "foresters.yml");
     }
 
     /* ══════════════════ COMMANDE /foret (identique à ton flux) ══════════════════ */
@@ -204,7 +204,10 @@ public final class Foret implements CommandExecutor, Listener {
     private boolean repairForest(Player player, String[] args) {
         ForestSession session = resolveSession(player, args);
         if (session == null) return true;
-        session.repair();
+        if (!session.repair()) {
+            player.sendMessage(ChatColor.RED + "La forêt contient des blocs à retirer avant réparation.");
+            return true;
+        }
         saveAllSessions();
         player.sendMessage(ChatColor.GREEN + "Forêt réparée.");
         return true;
@@ -480,8 +483,14 @@ public final class Foret implements CommandExecutor, Listener {
                 w, new Location(w, minX, y, minZ),
                 width, length, p.getUniqueId()
         );
+        Map<Block, Material> construction = fs.planBase(false);
+        if (construction == null) {
+            p.sendMessage(ChatColor.RED + "Le sol, le cadre ou les coffres empiètent sur des blocs occupés.");
+            sel.corner2 = null;
+            return;
+        }
         try {
-            registerSession(fs, true);
+            registerSession(fs, true, construction);
             saveSessions();
         } catch (RuntimeException | LinkageError failure) {
             plugin.getLogger().log(
@@ -511,24 +520,17 @@ public final class Foret implements CommandExecutor, Listener {
 
     /* ══════════════════ PERSISTENCE (interne) ══════════════════ */
     private void saveSessions() {
-        forestsYaml.set("forests", null);
-        int index = 0;
-        for (ForestSession session : sessions) {
-            forestsYaml.createSection(
-                    "forests." + index++,
-                    session.serialize()
-            );
-        }
-        YamlFiles.saveAtomically(
-                forestsYaml,
-                forestsFile,
-                plugin.getLogger(),
-                "forests.yml"
-        );
+        forests.save(sessions.stream().map(ForestSession::serialize));
     }
 
     private void saveForesters() {
-        forestersYaml.set("foresters", null);
+        if (forestersYaml == null) {
+            return;
+        }
+        if (forestersYaml.isSet("foresters") && !forestersYaml.isConfigurationSection("foresters")) {
+            plugin.getLogger().warning("[Foret] foresters.yml est conservé : section foresters invalide.");
+            return;
+        }
         for (ForesterRecord record : forestersById.values()) {
             forestersYaml.createSection(
                     "foresters." + record.workerId(),
@@ -543,9 +545,8 @@ public final class Foret implements CommandExecutor, Listener {
         );
     }
 
-    private void loadSessions() {
-        ConfigurationSection root =
-                forestsYaml.getConfigurationSection("forests");
+    private void loadSessions(UUID loadedWorld) {
+        ConfigurationSection root = forests.pendingEntries();
         if (root == null) {
             return;
         }
@@ -568,6 +569,9 @@ public final class Foret implements CommandExecutor, Listener {
 
             try {
                 UUID worldId = parseUuid(section.getString("world"));
+                if (loadedWorld != null && !loadedWorld.equals(worldId)) {
+                    continue;
+                }
                 World world = worldId == null
                         ? null
                         : Bukkit.getWorld(worldId);
@@ -698,7 +702,13 @@ public final class Foret implements CommandExecutor, Listener {
                     }
                 }
 
-                registerSession(session, false);
+                Map<Block, Material> construction = session.planBase(true);
+                if (construction == null) {
+                    plugin.getLogger().warning("[Foret] Forêt en attente : emprise occupée dans forests." + key);
+                    continue;
+                }
+                registerSession(session, false, construction);
+                forests.restored(key);
                 restored++;
             } catch (RuntimeException | LinkageError failure) {
                 plugin.getLogger().log(
@@ -738,6 +748,9 @@ public final class Foret implements CommandExecutor, Listener {
     private void loadForesters() {
         forestersById.clear();
         forestersByHut.clear();
+        if (forestersYaml == null) {
+            return;
+        }
         ConfigurationSection root = forestersYaml.getConfigurationSection("foresters");
         if (root == null) return;
 
@@ -772,12 +785,14 @@ public final class Foret implements CommandExecutor, Listener {
 
     private void registerSession(
             ForestSession session,
-            boolean spawnFresh) {
+            boolean spawnFresh,
+            Map<Block, Material> construction) {
+        boolean hadRecord = forestersByHut.containsKey(session.getHutId());
         sessions.add(session);
         sessionsByHut.put(session.getHutId(), session);
         try {
             ensureForesterRecord(session);
-            session.start(spawnFresh);
+            session.start(spawnFresh, construction);
             ensureMissingWorkerTask();
         } catch (RuntimeException | LinkageError failure) {
             /*
@@ -785,7 +800,7 @@ public final class Foret implements CommandExecutor, Listener {
              * ni tâche, ni enregistrement fantôme dans les index persistants.
              */
             try {
-                session.stop(true);
+                session.stop(!hadRecord);
             } catch (RuntimeException cleanupFailure) {
                 failure.addSuppressed(cleanupFailure);
             }
@@ -794,7 +809,9 @@ public final class Foret implements CommandExecutor, Listener {
             sessionsByWorkerId.values().removeIf(
                     indexed -> indexed == session
             );
-            discardForesterRecord(session.getHutId());
+            if (!hadRecord) {
+                discardForesterRecord(session.getHutId());
+            }
             throw failure;
         }
     }
@@ -918,12 +935,16 @@ public final class Foret implements CommandExecutor, Listener {
 
     private void scanLoadedEntities() {
         for (World world : Bukkit.getWorlds()) {
-            for (Villager villager : world.getEntitiesByClass(Villager.class)) {
-                handlePotentialForester(villager);
-            }
-            for (IronGolem golem : world.getEntitiesByClass(IronGolem.class)) {
-                handlePotentialGuard(golem);
-            }
+            scanLoadedEntities(world);
+        }
+    }
+
+    private void scanLoadedEntities(World world) {
+        for (Villager villager : world.getEntitiesByClass(Villager.class)) {
+            handlePotentialForester(villager);
+        }
+        for (IronGolem golem : world.getEntitiesByClass(IronGolem.class)) {
+            handlePotentialGuard(golem);
         }
     }
 
@@ -947,6 +968,9 @@ public final class Foret implements CommandExecutor, Listener {
         if (record != null) {
             forestersById.remove(record.workerId());
             sessionsByWorkerId.remove(record.workerId());
+            if (forestersYaml != null) {
+                forestersYaml.set("foresters." + record.workerId(), null);
+            }
             saveForesters();
         }
     }
@@ -975,8 +999,15 @@ public final class Foret implements CommandExecutor, Listener {
     /* ══════════════════ API PUBLIQUE (rétro‑compat) ══════════════════ */
     public void loadSavedSessions() {
         loadForesters();
-        loadSessions();
+        loadSessions(null);
         scanLoadedEntities();
+    }
+
+    @EventHandler
+    public void onWorldLoad(WorldLoadEvent event) {
+        World world = event.getWorld();
+        loadSessions(world.getUID());
+        scanLoadedEntities(world);
     }
 
     public void saveAllSessions() {
@@ -1161,18 +1192,17 @@ public final class Foret implements CommandExecutor, Listener {
         }
 
         /* ---------- cycle de vie ---------- */
-        void start(boolean spawnFresh) {
+        void start(boolean spawnFresh, Map<Block, Material> construction) {
             loadedChunk = w.getChunkAt(new Location(w, x0 + width / 2.0, y0, z0 + length / 2.0));
             // Je partage ce ticket avec les autres moteurs qui utilisent le même chunk.
             SharedChunkTickets.acquire(plugin, loadedChunk);
-            buildFrameGround();
+            buildBase(construction);
             if (plantSites.isEmpty()) {
                 scanExistingTreesAsSites();
             }
             if (plantSites.isEmpty()) {
                 placeSaplings(); // génère nos PlantSite 1x1 et 2x2
             }
-            createChestsIfMissing();
             ensureForesterBinding(spawnFresh);
             ensureGuardIntegrity();
             startLoop();
@@ -1387,36 +1417,71 @@ public final class Foret implements CommandExecutor, Listener {
             missingForesterCooldown = 0;
         }
 
-        void repair() {
-            buildFrameGround();
+        boolean repair() {
+            Map<Block, Material> construction = planBase(false);
+            if (construction == null) {
+                return false;
+            }
+            buildBase(construction);
             if (plantSites.isEmpty()) {
                 scanExistingTreesAsSites();
             }
             if (plantSites.isEmpty()) {
                 placeSaplings();
             }
-            createChestsIfMissing();
             ensureForesterBinding(false);
             ensureGuardIntegrity();
+            return true;
         }
 
         /* ---------- structures ---------- */
-        private void buildFrameGround() {
+        private Map<Block, Material> planBase(boolean restoring) {
+            Map<Block, Material> construction = new LinkedHashMap<>();
             for (int dx = -1; dx <= width; dx++) {
-                set(x0 + dx, y0, z0 - 1, FRAME);
-                set(x0 + dx, y0, z0 + length, FRAME);
+                construction.put(w.getBlockAt(x0 + dx, y0, z0 - 1), FRAME);
+                construction.put(w.getBlockAt(x0 + dx, y0, z0 + length), FRAME);
             }
             for (int dz = -1; dz <= length; dz++) {
-                set(x0 - 1, y0, z0 + dz, FRAME);
-                set(x0 + width, y0, z0 + dz, FRAME);
+                construction.put(w.getBlockAt(x0 - 1, y0, z0 + dz), FRAME);
+                construction.put(w.getBlockAt(x0 + width, y0, z0 + dz), FRAME);
             }
             for (int dx = 0; dx < width; dx++)
                 for (int dz = 0; dz < length; dz++)
-                    set(x0 + dx, y0, z0 + dz, Material.GRASS_BLOCK);
+                    construction.put(w.getBlockAt(x0 + dx, y0, z0 + dz), Material.GRASS_BLOCK);
 
-            // table de job au centre
-            jobSite = new Location(w, x0 + width / 2.0, y0, z0 + length / 2.0);
-            set(jobSite.getBlockX(), jobSite.getBlockY(), jobSite.getBlockZ(), JOB_TABLE);
+            construction.put(w.getBlockAt(x0 + width / 2, y0, z0 + length / 2), JOB_TABLE);
+            if (chests.isEmpty()) {
+                planDoubleChest(construction, x0 + width + 1, z0 - 2);
+                planDoubleChest(construction, x0 - 2, z0 + length + 1);
+            }
+            for (Map.Entry<Block, Material> change : construction.entrySet()) {
+                Block block = change.getKey();
+                if (!canBuildBaseOn(block.getType(), change.getValue(), restoring)
+                        || sessions.stream().anyMatch(other -> other != this
+                                && (other.isChest(block) || other.isProtectedStructure(block)))) {
+                    return null;
+                }
+            }
+            return construction;
+        }
+
+        private void planDoubleChest(Map<Block, Material> construction, int x, int z) {
+            construction.put(w.getBlockAt(x, y0, z), Material.CHEST);
+            construction.put(w.getBlockAt(x + 1, y0, z), Material.CHEST);
+        }
+
+        private void buildBase(Map<Block, Material> construction) {
+            jobSite = getHomeLocation();
+            for (Map.Entry<Block, Material> change : construction.entrySet()) {
+                Block block = change.getKey();
+                Material material = change.getValue();
+                if (block.getType() != material) {
+                    block.setType(material, false);
+                }
+                if (material == Material.CHEST) {
+                    chests.add(block);
+                }
+            }
         }
 
         private void scanExistingTreesAsSites() {
@@ -1453,20 +1518,28 @@ public final class Foret implements CommandExecutor, Listener {
                     if (try2x2) {
                         Material s = TWO_BY_TWO_SAPLINGS.get(R.nextInt(TWO_BY_TWO_SAPLINGS.size()));
                         Location base = new Location(w, x0 + ox, y0, z0 + oz);
-                        plant2x2(base, s);
-                        plantSites.add(new PlantSite(base, true, s));
-                        markTaken(taken, ox, oz, true);
-                    } else {
+                        PlantSite site = new PlantSite(base, true, s);
+                        if (plantSaplings(site.soils(), s)) {
+                            plantSites.add(site);
+                            markTaken(taken, ox, oz, true);
+                        }
+                    }
+                    if (!taken[ox][oz]) {
                         Material s = ONE_BY_ONE_SAPLINGS.get(R.nextInt(ONE_BY_ONE_SAPLINGS.size()));
                         Location base = new Location(w, x0 + ox, y0, z0 + oz);
-                        plant1x1(base, s);
-                        plantSites.add(new PlantSite(base, false, s));
-                        taken[ox][oz] = true;
+                        PlantSite site = new PlantSite(base, false, s);
+                        if (plantSaplings(site.soils(), s)) {
+                            plantSites.add(site);
+                            taken[ox][oz] = true;
+                        }
                     }
 
                     // petite lanterne près de la maille
                     if (MAILLAGE_SAPLINGS >= 5 && ox + 2 < width && oz + 2 < length) {
-                        set(x0 + ox + 2, y0 + 1, z0 + oz + 2, LIGHT);
+                        Block lantern = w.getBlockAt(x0 + ox + 2, y0 + 1, z0 + oz + 2);
+                        if (lantern.getType().isAir()) {
+                            lantern.setType(LIGHT, false);
+                        }
                     }
                 }
             }
@@ -1481,37 +1554,21 @@ public final class Foret implements CommandExecutor, Listener {
             }
         }
 
-        private void plant1x1(Location base, Material sapling) {
-            Block soil = w.getBlockAt(base.getBlockX(), base.getBlockY(), base.getBlockZ());
-            Block spot = soil.getRelative(BlockFace.UP);
-            if (!isValidSoil(soil.getType())) soil.setType(Material.GRASS_BLOCK, false);
-            spot.setType(sapling, false);
-        }
-
-        private void plant2x2(Location nwBase, Material sapling) {
-            // NW ancre
-            for (int dx = 0; dx <= 1; dx++) {
-                for (int dz = 0; dz <= 1; dz++) {
-                    Block soil = w.getBlockAt(nwBase.getBlockX() + dx, nwBase.getBlockY(), nwBase.getBlockZ() + dz);
-                    Block spot = soil.getRelative(BlockFace.UP);
-                    if (!isValidSoil(soil.getType())) soil.setType(Material.GRASS_BLOCK, false);
-                    spot.setType(sapling, false);
+        private boolean plantSaplings(List<Location> locations, Material sapling) {
+            List<Block> plantingSpots = new ArrayList<>();
+            for (Location location : locations) {
+                if (!inBounds(location)) {
+                    return false;
                 }
+                Block soil = location.getBlock();
+                Block above = soil.getRelative(BlockFace.UP);
+                if (!canPlantOn(soil.getType(), above.getType())) {
+                    return false;
+                }
+                plantingSpots.add(above);
             }
-        }
-
-        private void createChestsIfMissing() {
-            if (!chests.isEmpty()) return;
-            // deux coffres doubles opposés
-            makeDoubleChest(x0 + width + 1, z0 - 2);
-            makeDoubleChest(x0 - 2, z0 + length + 1);
-        }
-
-        private void makeDoubleChest(int x, int z) {
-            set(x, y0, z, Material.CHEST);
-            set(x + 1, y0, z, Material.CHEST);
-            chests.add(w.getBlockAt(x, y0, z));
-            chests.add(w.getBlockAt(x + 1, y0, z));
+            plantingSpots.forEach(block -> block.setType(sapling, false));
+            return true;
         }
 
         /* ---------- entités ---------- */
@@ -1683,7 +1740,7 @@ public final class Foret implements CommandExecutor, Listener {
             ItemStack tool = new ItemStack(Material.IRON_AXE);
             while (used < perTickBudget && !current.logsTopDown.isEmpty()) {
                 Block b = current.logsTopDown.remove(0);
-                if (b.getType().isAir()) continue;
+                if (!Tag.LOGS.isTagged(b.getType())) continue;
 
                 lookAt(forester, b.getLocation().add(0.5, 0.5, 0.5));
                 b.getWorld().playSound(b.getLocation(), Sound.BLOCK_WOOD_BREAK, 0.9f, 1.0f);
@@ -1736,20 +1793,7 @@ public final class Foret implements CommandExecutor, Listener {
         }
 
         private void doReplant() {
-            // spots à replanter
-            List<Location> spots = current.replantSpots();
-            int placed = 0;
-
-            for (Location l : spots) {
-                Block ground = w.getBlockAt(l.getBlockX(), l.getBlockY(), l.getBlockZ());
-                Block above = ground.getRelative(BlockFace.UP);
-                // dégage herbes/fleurs
-                if (!above.getType().isAir()) above.setType(Material.AIR, false);
-                if (!isValidSoil(ground.getType())) ground.setType(Material.GRASS_BLOCK, false);
-                above.setType(current.replantSapling, false);
-                placed++;
-            }
-
+            plantSaplings(current.replantSpots(), current.replantSapling);
             ensureLightAt(current.foot());
 
             current.state = JobState.COLLECT;
@@ -1888,6 +1932,9 @@ public final class Foret implements CommandExecutor, Listener {
 
         /* ---------- util ---------- */
         boolean isProtectedStructure(Block b) {
+            if (!w.equals(b.getWorld())) {
+                return false;
+            }
             Material m = b.getType();
 
             // 1) Les coffres NE SONT PAS une structure protégée
@@ -1972,10 +2019,6 @@ public final class Foret implements CommandExecutor, Listener {
                     && y >= y0 && y <= y0 + FOREST_HEIGHT;
         }
 
-        private void set(int x, int y, int z, Material mat) {
-            w.getBlockAt(x, y, z).setType(mat, false);
-        }
-
         private void ensureLightAt(Location foot) {
             Block check = w.getBlockAt(foot.getBlockX(), foot.getBlockY() + 1, foot.getBlockZ());
             if (check.getLightLevel() >= LIGHT_MIN_LEVEL) return;
@@ -1999,13 +2042,11 @@ public final class Foret implements CommandExecutor, Listener {
             }
 
             if (!isValidSoil(soil.getType())) {
-                soil.setType(Material.GRASS_BLOCK, false);
+                return;
             }
-
-            if (!plantingSpot.getType().isAir()) {
-                plantingSpot.setType(Material.AIR, false);
+            if (canPlantOn(soil.getType(), plantingSpot.getType())) {
+                plantingSpot.setType(sapling, false);
             }
-            plantingSpot.setType(sapling, false);
         }
 
         private void buildLeavesBfs(TreeJob job) {
@@ -2158,16 +2199,7 @@ public final class Foret implements CommandExecutor, Listener {
             }
 
             List<Location> replantSpots() {
-                List<Location> spots = new ArrayList<>();
-                if (site.is2x2) {
-                    spots.add(site.base.clone());
-                    spots.add(site.base.clone().add(1, 0, 0));
-                    spots.add(site.base.clone().add(0, 0, 1));
-                    spots.add(site.base.clone().add(1, 0, 1));
-                } else {
-                    spots.add(site.base.clone());
-                }
-                return spots;
+                return site.soils();
             }
         }
     }
@@ -2183,6 +2215,27 @@ public final class Foret implements CommandExecutor, Listener {
             case DIRT, GRASS_BLOCK, COARSE_DIRT, ROOTED_DIRT, PODZOL, MOSS_BLOCK, MUD, CLAY -> true;
             default -> false;
         };
+    }
+
+    static boolean canBuildBaseOn(Material existing, Material planned, boolean restoring) {
+        if (existing == planned) {
+            return restoring || planned != Material.CHEST;
+        }
+        return isAir(existing) || isValidSoil(existing);
+    }
+
+    static boolean canPlantOn(Material soil, Material cover) {
+        return isValidSoil(soil) && (isAir(cover) || switch (cover) {
+            case SHORT_GRASS, TALL_GRASS, FERN, LARGE_FERN, DEAD_BUSH, DANDELION,
+                    POPPY, BLUE_ORCHID, ALLIUM, AZURE_BLUET, RED_TULIP, ORANGE_TULIP,
+                    WHITE_TULIP, PINK_TULIP, OXEYE_DAISY, CORNFLOWER, LILY_OF_THE_VALLEY,
+                    WITHER_ROSE, TORCHFLOWER, OPEN_EYEBLOSSOM, CLOSED_EYEBLOSSOM -> true;
+            default -> false;
+        });
+    }
+
+    private static boolean isAir(Material material) {
+        return material == Material.AIR || material == Material.CAVE_AIR || material == Material.VOID_AIR;
     }
 
     private static void lookAt(Entity e, Location target) {
@@ -2230,6 +2283,13 @@ public final class Foret implements CommandExecutor, Listener {
             this.base = base;
             this.is2x2 = is2x2;
             this.sapling = sapling;
+        }
+
+        List<Location> soils() {
+            return is2x2
+                    ? List.of(base, base.clone().add(1, 0, 0), base.clone().add(0, 0, 1),
+                            base.clone().add(1, 0, 1))
+                    : List.of(base);
         }
 
         boolean isMature(World w) {

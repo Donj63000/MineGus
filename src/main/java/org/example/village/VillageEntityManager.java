@@ -12,8 +12,11 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.entity.IronGolem;
 import org.bukkit.entity.Villager;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.SpawnerSpawnEvent;
+import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.MerchantRecipe;
 import org.bukkit.metadata.FixedMetadataValue;
@@ -29,14 +32,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.logging.Level;
 
 /**
  * Gestion des PNJ / golems d'un village: spawn initial, nettoyage, quota global.
@@ -53,9 +55,8 @@ public final class VillageEntityManager {
 
     private static final Map<Integer, Location> VILLAGE_CENTERS =
             new HashMap<>();
-    private static final Map<Integer, Map<String, Location>> VILLAGE_ANCHORS =
-            new HashMap<>();
-    private static final Map<UUID, MerchantInfo> MERCHANTS = new HashMap<>();
+    private static final Map<Plugin, VillageMerchantStore> MERCHANT_STORES =
+            new WeakHashMap<>();
     private static final Map<Integer, BukkitTask> CAP_TASKS = new HashMap<>();
     private static final Map<Integer, BukkitTask> EXPIRY_TASKS =
             new HashMap<>();
@@ -246,6 +247,26 @@ public final class VillageEntityManager {
                 golem.setRemoveWhenFarAway(false);
             }
         }
+
+        @EventHandler
+        public void onEntitiesLoad(EntitiesLoadEvent event) {
+            for (Entity entity : event.getEntities()) {
+                Integer villageId = entity.getPersistentDataContainer().get(
+                        villageIdKey(plugin), PersistentDataType.INTEGER);
+                if (villageId != null && merchants(plugin).isRetired(villageId)) {
+                    entity.remove();
+                } else if (entity instanceof Villager villager) {
+                    adoptMerchant(plugin, villager);
+                }
+            }
+        }
+
+        @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+        public void onMerchantDeath(EntityDeathEvent event) {
+            if (event.getEntity() instanceof Villager villager) {
+                markMerchantDead(plugin, villager);
+            }
+        }
     }
 
     private static int countVillageEntities(Plugin plugin,
@@ -272,10 +293,8 @@ public final class VillageEntityManager {
                                     owner,
                                     "village_spawner_kind"
                             ),
-                            new NamespacedKey(
-                                    owner,
-                                    "village_spawner_cap"
-                            )
+                            new NamespacedKey(owner, "village_spawner_cap"),
+                            new NamespacedKey(owner, "village_merchant_type")
                     )
             );
         }
@@ -296,51 +315,52 @@ public final class VillageEntityManager {
     private record PopulationKeys(
             NamespacedKey villageId,
             NamespacedKey spawnerKind,
-            NamespacedKey spawnerCap) {
+            NamespacedKey spawnerCap,
+            NamespacedKey merchantType) {
     }
 
-    private enum MerchantType {
-        MINER,
-        LUMBERJACK,
-        FARMER,
-        BREEDER,
-        BLACKSMITH
-    }
+    enum MerchantType {
+        MINER("§eMineur"),
+        LUMBERJACK("§6Bûcheron"),
+        FARMER("§aAgriculteur"),
+        BREEDER("§dÉleveur"),
+        BLACKSMITH("§cForgeron");
 
-    private static class MerchantInfo {
-        final int villageId;
-        final MerchantType type;
+        private final String displayName;
 
-        MerchantInfo(int villageId, MerchantType type) {
-            this.villageId = villageId;
-            this.type = type;
+        MerchantType(String displayName) {
+            this.displayName = displayName;
         }
     }
 
-    private static void registerMerchant(Villager villager, int villageId, MerchantType type) {
+    private static VillageMerchantStore merchants(Plugin plugin) {
+        VillageMerchantStore store = MERCHANT_STORES.get(plugin);
+        if (store == null) {
+            store = new VillageMerchantStore(plugin);
+            MERCHANT_STORES.put(plugin, store);
+        }
+        return store;
+    }
+
+    public static boolean usesVillageId(Plugin plugin, int villageId) {
+        return VILLAGE_CENTERS.containsKey(villageId)
+                || merchants(plugin).containsVillage(villageId);
+    }
+
+    public static boolean canPersistMerchants(Plugin plugin) {
+        return merchants(plugin).isWritable();
+    }
+
+    private static void registerMerchant(
+            Plugin plugin, Villager villager, int villageId, MerchantType type) {
         if (villager == null) {
             return;
         }
-
-        Iterator<Map.Entry<UUID, MerchantInfo>> it = MERCHANTS.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<UUID, MerchantInfo> entry = it.next();
-            MerchantInfo info = entry.getValue();
-            if (info.villageId == villageId && info.type == type) {
-                UUID oldId = entry.getKey();
-                for (World world : Bukkit.getWorlds()) {
-                    Entity entity = world.getEntity(oldId);
-                    if (entity != null) {
-                        entity.remove();
-                        break;
-                    }
-                }
-                it.remove();
-                break;
-            }
-        }
-
-        MERCHANTS.put(villager.getUniqueId(), new MerchantInfo(villageId, type));
+        VillageMerchantStore.Key key = new VillageMerchantStore.Key(villageId, type);
+        VillageMerchantStore.Anchor anchor =
+                VillageMerchantStore.Anchor.from(villager.getLocation());
+        merchants(plugin).put(new VillageMerchantStore.Entry(key, anchor, villager.getUniqueId()));
+        markMerchantType(plugin, villager, type);
     }
 
     public static void spawnInitial(Plugin plugin,
@@ -387,7 +407,6 @@ public final class VillageEntityManager {
 
         initializePopulationListener(plugin);
         VILLAGE_CENTERS.put(villageId, center.clone());
-        VILLAGE_ANCHORS.put(villageId, cloneAnchors(anchors));
 
         Location spawnCenter = anchorOr(anchors, "plaza", center);
         World world = spawnCenter.getWorld();
@@ -482,30 +501,38 @@ public final class VillageEntityManager {
         setupBlacksmithTrades(blacksmith);
 
         registerMerchant(
+                plugin,
                 miner,
                 villageId,
                 MerchantType.MINER
         );
         registerMerchant(
+                plugin,
                 lumberjack,
                 villageId,
                 MerchantType.LUMBERJACK
         );
         registerMerchant(
+                plugin,
                 farmer,
                 villageId,
                 MerchantType.FARMER
         );
         registerMerchant(
+                plugin,
                 breeder,
                 villageId,
                 MerchantType.BREEDER
         );
         registerMerchant(
+                plugin,
                 blacksmith,
                 villageId,
                 MerchantType.BLACKSMITH
         );
+        if (!merchants(plugin).save()) {
+            throw new IllegalStateException("Impossible de sauvegarder les marchands du village.");
+        }
 
         // PNJ civils supplémentaires : ils donnent une fonction visible aux
         // nouveaux bâtiments, sans recevoir les échanges spéciaux du plugin.
@@ -783,6 +810,14 @@ public final class VillageEntityManager {
     }
 
     public static void startMerchantGuardTask(Plugin plugin) {
+        for (World world : plugin.getServer().getWorlds()) {
+            for (Entity entity : world.getEntities()) {
+                if (entity instanceof Villager villager) {
+                    adoptMerchant(plugin, villager);
+                }
+            }
+        }
+        merchants(plugin).save();
         new BukkitRunnable() {
             @Override
             public void run() {
@@ -791,112 +826,124 @@ public final class VillageEntityManager {
         }.runTaskTimer(plugin, 20L * 10, 20L * 10);
     }
 
-    private static void guardMerchants(Plugin plugin) {
-        List<MerchantInfo> merchantsToRespawn = new ArrayList<>();
-        Iterator<Map.Entry<UUID, MerchantInfo>> it =
-                MERCHANTS.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<UUID, MerchantInfo> entry = it.next();
-            UUID uuid = entry.getKey();
-            MerchantInfo info = entry.getValue();
-
-            Entity entity = null;
-            for (World world : Bukkit.getWorlds()) {
-                entity = world.getEntity(uuid);
-                if (entity != null) {
-                    break;
+    static void guardMerchants(Plugin plugin) {
+        VillageMerchantStore store = merchants(plugin);
+        if (!store.isWritable()) {
+            return;
+        }
+        for (VillageMerchantStore.Entry entry : store.snapshot()) {
+            Location anchor = entry.anchor().resolve();
+            if (anchor == null || !anchor.getWorld().isChunkLoaded(
+                    anchor.getBlockX() >> 4, anchor.getBlockZ() >> 4)
+                    || !anchor.getChunk().isEntitiesLoaded()) {
+                continue;
+            }
+            if (entry.entityId() == null) {
+                try {
+                    Villager replacement = respawnMerchant(plugin, entry.key(), anchor);
+                    if (replacement.isValid()) {
+                        store.put(entry.withEntity(replacement.getUniqueId()));
+                    }
+                } catch (RuntimeException failure) {
+                    plugin.getLogger().log(Level.WARNING,
+                            "Le marchand " + entry.key() + " sera recréé plus tard.", failure);
                 }
-            }
-
-            if (!(entity instanceof Villager villager)
-                    || villager.isDead()
-                    || !villager.isValid()) {
-                /*
-                 * Le respawn ajoute une nouvelle entrée dans MERCHANTS. Il est
-                 * donc différé après l'itération afin de ne jamais modifier la
-                 * carte pendant que son Iterator est actif.
-                 */
-                it.remove();
-                merchantsToRespawn.add(info);
                 continue;
             }
-
-            Location center = VILLAGE_CENTERS.get(info.villageId);
-            if (center == null || center.getWorld() == null) {
-                continue;
-            }
-            Location anchor = merchantAnchor(
-                    info.villageId,
-                    info.type,
-                    center
-            );
-
-            if (!villager.getWorld().equals(center.getWorld())) {
-                villager.teleport(anchor);
-                continue;
-            }
-
-            double maxDist2 =
-                    MERCHANT_GUARD_RADIUS * MERCHANT_GUARD_RADIUS;
-            if (villager.getLocation().distanceSquared(center) > maxDist2) {
+            // Un UUID introuvable peut être dans un chunk déchargé.
+            Entity existing = Bukkit.getEntity(entry.entityId());
+            if (existing instanceof Villager villager && villager.isValid()
+                    && (!villager.getWorld().equals(anchor.getWorld())
+                    || villager.getLocation().distanceSquared(anchor)
+                    > MERCHANT_GUARD_RADIUS * MERCHANT_GUARD_RADIUS)) {
                 villager.teleport(anchor);
             }
         }
-
-        merchantsToRespawn.forEach(info ->
-                respawnMerchant(plugin, info));
+        store.save();
     }
 
-    private static void respawnMerchant(Plugin plugin, MerchantInfo info) {
-        Location center = VILLAGE_CENTERS.get(info.villageId);
-        if (center == null) {
+    static void adoptMerchant(Plugin plugin, Villager villager) {
+        VillageMerchantStore.Key key = merchantKey(plugin, villager);
+        if (key == null) {
             return;
         }
-        World world = center.getWorld();
-        if (world == null) {
+        VillageMerchantStore store = merchants(plugin);
+        if (!store.isWritable()) {
             return;
         }
+        VillageMerchantStore.Entry entry = store.get(key);
+        if (store.isRetired(key.villageId())) {
+            // Une annulation a supprimé l'entrée alors que cette entité était déchargée.
+            villager.remove();
+        } else if (entry == null) {
+            registerMerchant(plugin, villager, key.villageId(), key.type());
+        } else if (entry.entityId() != null
+                && !entry.entityId().equals(villager.getUniqueId())
+                && entry.anchor().worldId().equals(villager.getWorld().getUID())) {
+            villager.remove();
+        } else if (entry.entityId() == null) {
+            // Je récupère un remplaçant dont le monde a été sauvé avant le registre.
+            store.put(entry.withEntity(villager.getUniqueId()));
+            markMerchantType(plugin, villager, key.type());
+        }
+    }
 
-        String name;
-        Villager.Profession profession;
-        switch (info.type) {
-            case MINER -> {
-                name = "§eMineur";
-                profession = Villager.Profession.TOOLSMITH;
-            }
-            case LUMBERJACK -> {
-                name = "§6Bûcheron";
-                profession = Villager.Profession.FLETCHER;
-            }
-            case FARMER -> {
-                name = "§aAgriculteur";
-                profession = Villager.Profession.FARMER;
-            }
-            case BREEDER -> {
-                name = "§dÉleveur";
-                profession = Villager.Profession.SHEPHERD;
-            }
-            case BLACKSMITH -> {
-                name = "§cForgeron";
-                profession = Villager.Profession.ARMORER;
-            }
-            default -> {
-                return;
+    static void markMerchantDead(Plugin plugin, Villager villager) {
+        VillageMerchantStore.Key key = merchantKey(plugin, villager);
+        if (key == null) {
+            return;
+        }
+        VillageMerchantStore store = merchants(plugin);
+        VillageMerchantStore.Entry entry = store.get(key);
+        if (store.isWritable() && entry != null
+                && villager.getUniqueId().equals(entry.entityId())) {
+            store.put(entry.withEntity(null));
+            store.save();
+        }
+    }
+
+    private static VillageMerchantStore.Key merchantKey(Plugin plugin, Villager villager) {
+        PersistentDataContainer data = villager.getPersistentDataContainer();
+        Integer villageId = data.get(villageIdKey(plugin), PersistentDataType.INTEGER);
+        if (villageId == null) {
+            return null;
+        }
+        String type = data.get(persistentKeys(plugin).merchantType(), PersistentDataType.STRING);
+        for (MerchantType role : MerchantType.values()) {
+            if (role.name().equals(type)
+                    || type == null && role.displayName.equals(villager.getCustomName())) {
+                return new VillageMerchantStore.Key(villageId, role);
             }
         }
+        return null;
+    }
 
-        Location spawnLoc = merchantAnchor(info.villageId, info.type, center);
-        Villager villager = spawnNamed(world, plugin, spawnLoc, name, profession, info.villageId);
+    private static void markMerchantType(Plugin plugin, Villager villager, MerchantType role) {
+        villager.getPersistentDataContainer().set(
+                persistentKeys(plugin).merchantType(), PersistentDataType.STRING, role.name());
+    }
 
-        switch (info.type) {
+    private static Villager respawnMerchant(
+            Plugin plugin, VillageMerchantStore.Key key, Location anchor) {
+        MerchantType role = key.type();
+        Villager.Profession profession = switch (role) {
+            case MINER -> Villager.Profession.TOOLSMITH;
+            case LUMBERJACK -> Villager.Profession.FLETCHER;
+            case FARMER -> Villager.Profession.FARMER;
+            case BREEDER -> Villager.Profession.SHEPHERD;
+            case BLACKSMITH -> Villager.Profession.ARMORER;
+        };
+        Villager villager = spawnNamed(anchor.getWorld(), plugin, anchor,
+                role.displayName, profession, key.villageId());
+        markMerchantType(plugin, villager, role);
+        switch (role) {
             case MINER -> setupMinerTrades(villager);
             case LUMBERJACK -> setupLumberjackTrades(villager);
             case FARMER -> setupFarmerTrades(villager);
             case BREEDER -> setupBreederTrades(villager);
             case BLACKSMITH -> setupBlacksmithTrades(villager);
         }
-
-        registerMerchant(villager, info.villageId, info.type);
+        return villager;
     }
 
     private static void scheduleExpiry(Plugin plugin,
@@ -933,11 +980,15 @@ public final class VillageEntityManager {
                     .unregisterVillage(villageId);
         }
 
+        cleanupPopulation(plugin, villageId, false);
+    }
+
+    public static void cleanupPopulation(Plugin plugin, int villageId) {
+        cleanupPopulation(plugin, villageId, true);
+    }
+
+    private static void cleanupPopulation(Plugin plugin, int villageId, boolean retired) {
         VILLAGE_CENTERS.remove(villageId);
-        VILLAGE_ANCHORS.remove(villageId);
-        MERCHANTS.entrySet().removeIf(
-                entry -> entry.getValue().villageId == villageId
-        );
 
         BukkitTask capTask = CAP_TASKS.remove(villageId);
         if (capTask != null) {
@@ -960,6 +1011,12 @@ public final class VillageEntityManager {
                                     villageId
                             ))
                     .forEach(Entity::remove);
+        }
+        VillageMerchantStore store = merchants(plugin);
+        store.removeVillage(villageId, retired);
+        if (store.isWritable() && !store.save()) {
+            throw new IllegalStateException(
+                    "Impossible d'enregistrer la suppression des marchands du village.");
         }
     }
 
@@ -1017,21 +1074,6 @@ public final class VillageEntityManager {
             }
         }
         return false;
-    }
-
-    private static Map<String, Location> cloneAnchors(
-            Map<String, Location> anchors) {
-        if (anchors == null || anchors.isEmpty()) {
-            return Map.of();
-        }
-
-        Map<String, Location> copy = new LinkedHashMap<>();
-        anchors.forEach((key, location) -> {
-            if (key != null && location != null) {
-                copy.put(key, location.clone());
-            }
-        });
-        return copy;
     }
 
     private static List<Location> collectResidentAnchors(
@@ -1168,22 +1210,6 @@ public final class VillageEntityManager {
             return anchors.get(key);
         }
         return fallback;
-    }
-
-    private static Location merchantAnchor(int villageId, MerchantType type, Location fallback) {
-        Map<String, Location> anchors = VILLAGE_ANCHORS.getOrDefault(villageId, Map.of());
-        Location anchor = switch (type) {
-            case MINER -> anchorOr(anchors, "service_yard", anchorOr(anchors, "gate", fallback));
-            case LUMBERJACK -> anchorOr(
-                    anchors,
-                    "carpenter",
-                    anchorOr(anchors, "gate", fallback)
-            );
-            case FARMER -> anchorOr(anchors, "farm", fallback);
-            case BREEDER -> anchorOr(anchors, "pen", fallback);
-            case BLACKSMITH -> anchorOr(anchors, "forge", fallback);
-        };
-        return anchor.clone().add(0.5, 1, 0.5);
     }
 
     private static Villager spawnNamed(World world,

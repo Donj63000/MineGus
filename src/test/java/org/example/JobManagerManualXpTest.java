@@ -41,7 +41,7 @@ class JobManagerManualXpTest {
 
     @Test
     void grantsXpOnlyForManualPickaxeMiningAndLevelsUpAtConfiguredThreshold() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
         JobManager jobManager = plugin.getJobManager();
 

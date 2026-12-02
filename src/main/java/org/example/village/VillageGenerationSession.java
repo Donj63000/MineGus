@@ -1,7 +1,13 @@
 package org.example.village;
 
+import org.bukkit.Chunk;
 import org.bukkit.Location;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.TileState;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.plugin.Plugin;
+import org.example.forestry2.SharedChunkTickets;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -20,10 +26,12 @@ import java.util.UUID;
 public final class VillageGenerationSession {
     private final int villageId;
     private final Map<Location, BlockData> originalBlocks = new LinkedHashMap<>();
+    private final Map<Location, TileState> originalTileStates = new LinkedHashMap<>();
     private final Set<Location> originalArtificialBlocks = new LinkedHashSet<>();
     private final Set<UUID> generatedEntities = new LinkedHashSet<>();
     private final Set<Location> generatedSpawners = new LinkedHashSet<>();
     private final Map<String, Location> anchors = new LinkedHashMap<>();
+    private final Set<Chunk> reservedChunks = new LinkedHashSet<>();
 
     /*
      * Ces marqueurs distinguent les sous-systèmes publiés par cette transaction
@@ -31,6 +39,7 @@ public final class VillageGenerationSession {
      */
     private boolean treasuryRegistered;
     private boolean knightGarrisonRegistered;
+    private boolean populationStarted;
 
     public VillageGenerationSession(int villageId) {
         this.villageId = villageId;
@@ -49,6 +58,30 @@ public final class VillageGenerationSession {
 
     public Map<Location, BlockData> getOriginalBlocks() {
         return Collections.unmodifiableMap(originalBlocks);
+    }
+
+    public Map<Location, TileState> getOriginalTileStates() {
+        return Collections.unmodifiableMap(originalTileStates);
+    }
+
+    public void reserveChunk(Plugin plugin, Chunk chunk) {
+        if (!reservedChunks.contains(chunk)) {
+            SharedChunkTickets.acquire(plugin, chunk);
+            reservedChunks.add(chunk);
+        }
+    }
+
+    public void releaseChunks(Plugin plugin) {
+        for (Chunk chunk : new LinkedHashSet<>(reservedChunks)) {
+            try {
+                SharedChunkTickets.release(plugin, chunk);
+                reservedChunks.remove(chunk);
+            } catch (RuntimeException failure) {
+                plugin.getLogger().log(java.util.logging.Level.WARNING,
+                        "Impossible de libérer un chunk du village " + villageId,
+                        failure);
+            }
+        }
     }
 
     public Set<UUID> getGeneratedEntities() {
@@ -77,6 +110,26 @@ public final class VillageGenerationSession {
 
     public void markKnightGarrisonRegistered() {
         knightGarrisonRegistered = true;
+    }
+
+    public boolean isPopulationStarted() {
+        return populationStarted;
+    }
+
+    public void markPopulationStarted() {
+        populationStarted = true;
+    }
+
+    public void rememberOriginal(Block block, boolean artificial) {
+        Location key = blockLocation(block.getLocation());
+        if (originalBlocks.containsKey(key)) {
+            return;
+        }
+        BlockState state = block.getState();
+        rememberOriginal(key, state.getBlockData(), artificial);
+        if (state instanceof TileState tile) {
+            originalTileStates.put(key, tile);
+        }
     }
 
     /**

@@ -7,9 +7,8 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.Lectern;
-import org.bukkit.block.data.Bisected;
+import org.bukkit.block.data.Directional;
 import org.bukkit.block.data.type.Chest;
-import org.bukkit.block.data.type.Door;
 import org.bukkit.block.data.type.Stairs;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.BookMeta;
@@ -23,25 +22,38 @@ import java.util.Queue;
 import java.util.Set;
 
 /**
- * Construit la salle des coffres souterraine du donjon de {@code /village}.
+ * Construit le complexe souterrain de stockage du donjon de {@code /village}.
  *
- * <p>La coque extérieure possède deux blocs d'obsidienne. Le quartz, la
- * diorite polie, les tapis et l'or sont uniquement un parement intérieur :
- * casser un élément décoratif ne met donc jamais directement le terrain à nu.</p>
+ * <p>Le plan est orienté vers le nord : une salle principale de 50 × 50 blocs
+ * prolonge un couloir de 10 × 90 blocs, auquel quatre salles de 40 × 20 blocs
+ * sont raccordées. Toutes les dimensions désignent l'espace intérieur utile ;
+ * les murs de pierre ont exactement un bloc d'épaisseur.</p>
  */
 public final class TreasuryBuilder {
 
     private static final int BODY_DEPTH = 15;
+    private static final int FLOOR_OFFSET = -18;
+    private static final int ROOM_CLEAR_HEIGHT = 15;
+    private static final int CORRIDOR_CLEAR_HEIGHT = 5;
+    private static final int WALL_THICKNESS = 1;
 
-    private static final int OUTER_HALF_WIDTH = 20;
-    private static final int OUTER_HALF_DEPTH = 16;
-    private static final int OUTER_FLOOR_OFFSET = -20;
-    private static final int OUTER_CEILING_OFFSET = -5;
-    private static final int SHELL_THICKNESS = 2;
+    private static final int MAIN_ROOM_WIDTH = 50;
+    private static final int MAIN_ROOM_DEPTH = 50;
+    private static final int SIDE_ROOM_WIDTH = 40;
+    private static final int SIDE_ROOM_DEPTH = 20;
+    private static final int CORRIDOR_WIDTH = 10;
+    private static final int CORRIDOR_LENGTH = 90;
 
-    private static final int STAIR_STEPS = 18;
     private static final int STAIR_WIDTH = 2;
+    private static final int STAIR_MIN_X_OFFSET = -4;
+    private static final int STAIR_START_Z_FROM_BODY_SOUTH = -2;
     private static final int ACCESS_TOP_OFFSET = 4;
+    private static final int STAIR_OPEN_EXIT_STEPS = 3;
+
+    private static final Material WALL_MATERIAL = Material.STONE_BRICKS;
+    private static final Material FLOOR_MATERIAL = Material.POLISHED_DIORITE;
+    private static final Material FLOOR_ACCENT = Material.SMOOTH_STONE;
+    private static final Material CEILING_MATERIAL = Material.STONE_BRICKS;
 
     private TreasuryBuilder() {
     }
@@ -50,15 +62,17 @@ public final class TreasuryBuilder {
      * Profondeur maximale écrite sous le niveau principal du village.
      */
     public static int foundationDepth() {
-        return -OUTER_FLOOR_OFFSET;
+        return -FLOOR_OFFSET;
     }
 
     /**
-     * Vérifie que la chambre forte tient dans les limites verticales du monde.
+     * Vérifie que le sol, les plafonds et l'accès tiennent dans le monde.
      */
     public static boolean fitsVertically(World world, int baseY) {
         return world != null
-                && baseY + OUTER_FLOOR_OFFSET >= world.getMinHeight()
+                && baseY + FLOOR_OFFSET >= world.getMinHeight()
+                && baseY + FLOOR_OFFSET + ROOM_CLEAR_HEIGHT
+                + WALL_THICKNESS < world.getMaxHeight()
                 && baseY + ACCESS_TOP_OFFSET < world.getMaxHeight();
     }
 
@@ -66,9 +80,8 @@ public final class TreasuryBuilder {
      * Prépare l'intégralité de la salle et renvoie son plan persistant.
      *
      * <p>Toutes les écritures de blocs passent par le callback transactionnel
-     * fourni par {@link Village}. Les configurations de coffres, portes,
-     * escaliers et pupitre sont ajoutées après leur matériau : l'état original
-     * du bloc a donc déjà été mémorisé pour {@code /village undo}.</p>
+     * fourni par {@link Village}. Les configurations de coffres, escaliers et
+     * pupitre sont ajoutées après leur matériau afin de préserver le rollback.</p>
      */
     public static Plan build(Location villageCenter,
                              int radiusZ,
@@ -95,294 +108,114 @@ public final class TreasuryBuilder {
                 baseY
         );
 
-        buildArmoredRoom(queue, setBlock, geometry);
-        decorateRoom(queue, setBlock, geometry);
-        buildAntechamber(queue, setBlock, geometry);
+        buildStorageComplex(queue, setBlock, geometry);
+        buildOpenings(queue, setBlock, geometry);
         buildStaircase(queue, world, setBlock, geometry);
-        buildVaultDoor(queue, world, setBlock, geometry);
+        decorateComplex(queue, world, setBlock, geometry);
 
         List<VillageTreasury.BlockPoint> containers =
                 buildChestGalleries(queue, world, setBlock, geometry);
         VillageTreasury.BlockPoint ledger =
                 buildCentralLedger(queue, setBlock, geometry);
-        decorateCarpetsAndLighting(queue, setBlock, geometry, ledger);
-
         List<Location> guardAnchors = guardAnchors(world, geometry);
-        List<VillageTreasury.BlockPoint> doors = List.of(
-                new VillageTreasury.BlockPoint(
-                        geometry.centerX() - 1,
-                        geometry.interiorFloorY() + 1,
-                        geometry.innerSouthZ()
-                ),
-                new VillageTreasury.BlockPoint(
-                        geometry.centerX(),
-                        geometry.interiorFloorY() + 1,
-                        geometry.innerSouthZ()
-                )
-        );
 
-        VillageTreasury.Cuboid armoredRoom =
-                VillageTreasury.Cuboid.normalized(
-                        geometry.outerMinX(),
-                        geometry.outerMaxX(),
-                        geometry.outerFloorY(),
-                        geometry.outerCeilingY(),
-                        geometry.outerMinZ(),
-                        geometry.outerMaxZ()
-                );
-        VillageTreasury.Cuboid access =
-                VillageTreasury.Cuboid.normalized(
-                        geometry.centerX() + 3,
-                        geometry.centerX() + 8,
-                        geometry.outerFloorY(),
-                        baseY + ACCESS_TOP_OFFSET,
-                        geometry.stairStartZ() - 1,
-                        geometry.stairEndZ() + 2
-                );
-        VillageTreasury.Cuboid antechamber =
-                VillageTreasury.Cuboid.normalized(
-                        geometry.centerX() - 8,
-                        geometry.centerX() + 8,
-                        geometry.outerFloorY(),
-                        geometry.interiorFloorY() + 8,
-                        geometry.outerMaxZ() + 1,
-                        geometry.stairEndZ() + 2
-                );
-        VillageTreasury.Cuboid roomBounds =
-                VillageTreasury.Cuboid.normalized(
-                        geometry.innerMinX() + 1,
-                        geometry.innerMaxX() - 1,
-                        geometry.interiorFloorY() + 1,
-                        geometry.interiorCeilingY() - 1,
-                        geometry.innerMinZ() + 1,
-                        geometry.innerMaxZ() - 1
-                );
+        VillageTreasury.Cuboid roomBounds = cuboid(
+                new Rect(
+                        geometry.envelope().minX() + WALL_THICKNESS,
+                        geometry.envelope().maxX() - WALL_THICKNESS,
+                        geometry.envelope().minZ() + WALL_THICKNESS,
+                        geometry.envelope().maxZ() - WALL_THICKNESS
+                ),
+                geometry.floorY() + 1,
+                geometry.roomCeilingY() - 1
+        );
+        List<VillageTreasury.Cuboid> protectedZones = new ArrayList<>();
+        for (Room room : geometry.rooms()) {
+            protectedZones.add(cuboid(
+                    room.interior().expand(WALL_THICKNESS),
+                    geometry.floorY(),
+                    geometry.roomCeilingY()
+            ));
+        }
+        protectedZones.add(cuboid(
+                geometry.corridor().expand(WALL_THICKNESS),
+                geometry.floorY(),
+                geometry.corridorCeilingY()
+        ));
+        protectedZones.add(VillageTreasury.Cuboid.normalized(
+                geometry.stairMinX() - 1,
+                geometry.stairMaxX() + 1,
+                geometry.floorY(),
+                baseY + ACCESS_TOP_OFFSET,
+                geometry.southWallZ() - 1,
+                geometry.stairStartZ() + 1
+        ));
 
         return new Plan(
                 roomBounds,
-                List.of(armoredRoom, access, antechamber),
+                protectedZones,
                 containers,
                 ledger,
-                doors,
+                List.of(),
                 guardAnchors,
                 new Location(
                         world,
-                        geometry.centerX() + 0.5D,
-                        geometry.interiorFloorY() + 1.0D,
-                        geometry.roomCenterZ() + 0.5D
+                        geometry.axisX() - 0.5D,
+                        geometry.floorY() + 1.0D,
+                        geometry.mainRoom().interior().centerZ() + 0.5D
                 )
         );
     }
 
-    private static void buildArmoredRoom(
+    /**
+     * Je construis chaque branche séparément pour ne jamais creuser la roche
+     * comprise entre les quatre salles latérales.
+     */
+    private static void buildStorageComplex(
             Queue<Runnable> queue,
             TerrainManager.SetBlock setBlock,
             Geometry geometry) {
-        for (int x = geometry.outerMinX();
-             x <= geometry.outerMaxX();
-             x++) {
-            for (int z = geometry.outerMinZ();
-                 z <= geometry.outerMaxZ();
-                 z++) {
+        for (Room room : geometry.rooms()) {
+            enqueueVolume(
+                    queue,
+                    setBlock,
+                    room.interior(),
+                    geometry.floorY(),
+                    geometry.roomCeilingY()
+            );
+        }
+        enqueueVolume(
+                queue,
+                setBlock,
+                geometry.corridor(),
+                geometry.floorY(),
+                geometry.corridorCeilingY()
+        );
+    }
+
+    private static void enqueueVolume(
+            Queue<Runnable> queue,
+            TerrainManager.SetBlock setBlock,
+            Rect interior,
+            int floorY,
+            int ceilingY) {
+        Rect structure = interior.expand(WALL_THICKNESS);
+        for (int x = structure.minX(); x <= structure.maxX(); x++) {
+            for (int z = structure.minZ(); z <= structure.maxZ(); z++) {
                 int columnX = x;
                 int columnZ = z;
                 queue.add(() -> {
-                    for (int y = geometry.outerFloorY();
-                         y <= geometry.outerCeilingY();
-                         y++) {
-                        boolean shell =
-                                columnX < geometry.outerMinX()
-                                        + SHELL_THICKNESS
-                                || columnX > geometry.outerMaxX()
-                                        - SHELL_THICKNESS
-                                || columnZ < geometry.outerMinZ()
-                                        + SHELL_THICKNESS
-                                || columnZ > geometry.outerMaxZ()
-                                        - SHELL_THICKNESS
-                                || y < geometry.outerFloorY()
-                                        + SHELL_THICKNESS
-                                || y > geometry.outerCeilingY()
-                                        - SHELL_THICKNESS;
-                        setBlock.set(
-                                columnX,
-                                y,
-                                columnZ,
-                                shell ? Material.OBSIDIAN : Material.AIR
-                        );
-                    }
-                });
-            }
-        }
-    }
-
-    private static void decorateRoom(
-            Queue<Runnable> queue,
-            TerrainManager.SetBlock setBlock,
-            Geometry geometry) {
-        for (int x = geometry.innerMinX();
-             x <= geometry.innerMaxX();
-             x++) {
-            for (int z = geometry.innerMinZ();
-                 z <= geometry.innerMaxZ();
-                 z++) {
-                int tileX = x;
-                int tileZ = z;
-                queue.add(() -> {
-                    int selector = Math.floorMod(
-                            tileX * 31 + tileZ * 17,
-                            8
-                    );
-                    Material floor = selector == 0
-                            ? Material.GOLD_BLOCK
-                            : ((tileX + tileZ) & 1) == 0
-                            ? Material.SMOOTH_QUARTZ
-                            : Material.POLISHED_DIORITE;
-                    setBlock.set(
-                            tileX,
-                            geometry.interiorFloorY(),
-                            tileZ,
-                            floor
-                    );
-
-                    boolean light = Math.floorMod(
-                            tileX - geometry.centerX(),
-                            8
-                    ) == 0
-                            && Math.floorMod(
-                            tileZ - geometry.roomCenterZ(),
-                            8
-                    ) == 0;
-                    boolean goldGrid =
-                            Math.floorMod(
-                                    tileX - geometry.centerX(),
-                                    8
-                            ) == 0
-                                    || Math.floorMod(
-                                    tileZ - geometry.roomCenterZ(),
-                                    8
-                            ) == 0;
-                    setBlock.set(
-                            tileX,
-                            geometry.interiorCeilingY(),
-                            tileZ,
-                            light
-                                    ? Material.SEA_LANTERN
-                                    : goldGrid
-                                    ? Material.GOLD_BLOCK
-                                    : Material.SMOOTH_QUARTZ
-                    );
-                });
-            }
-        }
-
-        for (int x = geometry.innerMinX();
-             x <= geometry.innerMaxX();
-             x++) {
-            buildDecoratedWallColumn(
-                    queue,
-                    setBlock,
-                    geometry,
-                    x,
-                    geometry.innerMinZ(),
-                    Math.floorMod(x - geometry.centerX(), 4) == 0
-            );
-            buildDecoratedWallColumn(
-                    queue,
-                    setBlock,
-                    geometry,
-                    x,
-                    geometry.innerMaxZ(),
-                    Math.floorMod(x - geometry.centerX(), 4) == 0
-            );
-        }
-        for (int z = geometry.innerMinZ() + 1;
-             z < geometry.innerMaxZ();
-             z++) {
-            buildDecoratedWallColumn(
-                    queue,
-                    setBlock,
-                    geometry,
-                    geometry.innerMinX(),
-                    z,
-                    Math.floorMod(z - geometry.roomCenterZ(), 4) == 0
-            );
-            buildDecoratedWallColumn(
-                    queue,
-                    setBlock,
-                    geometry,
-                    geometry.innerMaxX(),
-                    z,
-                    Math.floorMod(z - geometry.roomCenterZ(), 4) == 0
-            );
-        }
-    }
-
-    private static void buildDecoratedWallColumn(
-            Queue<Runnable> queue,
-            TerrainManager.SetBlock setBlock,
-            Geometry geometry,
-            int x,
-            int z,
-            boolean pillar) {
-        queue.add(() -> {
-            for (int y = geometry.interiorFloorY() + 1;
-                 y < geometry.interiorCeilingY();
-                 y++) {
-                Material material;
-                if (y == geometry.interiorFloorY() + 5) {
-                    material = Material.GOLD_BLOCK;
-                } else if (pillar) {
-                    material = Material.QUARTZ_PILLAR;
-                } else if (Math.floorMod(x * 13 + y * 7 + z, 11) == 0) {
-                    material = Material.CHISELED_QUARTZ_BLOCK;
-                } else {
-                    material = Material.SMOOTH_QUARTZ;
-                }
-                setBlock.set(x, y, z, material);
-            }
-        });
-    }
-
-    private static void buildAntechamber(
-            Queue<Runnable> queue,
-            TerrainManager.SetBlock setBlock,
-            Geometry geometry) {
-        int minX = geometry.centerX() - 8;
-        int maxX = geometry.centerX() + 8;
-        int minZ = geometry.outerMaxZ() + 1;
-        int maxZ = geometry.stairEndZ() + 2;
-        int minY = geometry.outerFloorY();
-        int maxY = geometry.interiorFloorY() + 8;
-
-        for (int x = minX; x <= maxX; x++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                int columnX = x;
-                int columnZ = z;
-                queue.add(() -> {
-                    for (int y = minY; y <= maxY; y++) {
-                        boolean outerShell = columnX == minX
-                                || columnX == maxX
-                                || columnZ == maxZ
-                                || y <= minY + 1
-                                || y == maxY;
-                        boolean innerWall = columnX == minX + 1
-                                || columnX == maxX - 1
-                                || columnZ == maxZ - 1;
+                    for (int y = floorY; y <= ceilingY; y++) {
+                        boolean floor = y == floorY;
+                        boolean ceiling = y == ceilingY;
+                        boolean wall = !interior.contains(columnX, columnZ);
                         Material material;
-                        if (outerShell) {
-                            material = Material.OBSIDIAN;
-                        } else if (y == geometry.interiorFloorY()) {
-                            material = ((columnX + columnZ) & 1) == 0
-                                    ? Material.POLISHED_DIORITE
-                                    : Material.SMOOTH_QUARTZ;
-                        } else if (y == maxY - 1) {
-                            material = Math.floorMod(columnX, 5) == 0
-                                    ? Material.GOLD_BLOCK
-                                    : Material.SMOOTH_QUARTZ;
-                        } else if (innerWall) {
-                            material = y == geometry.interiorFloorY() + 4
-                                    ? Material.GOLD_BLOCK
-                                    : Material.SMOOTH_QUARTZ;
+                        if (floor) {
+                            material = floorMaterial(columnX, columnZ);
+                        } else if (ceiling) {
+                            material = CEILING_MATERIAL;
+                        } else if (wall) {
+                            material = WALL_MATERIAL;
                         } else {
                             material = Material.AIR;
                         }
@@ -393,134 +226,200 @@ public final class TreasuryBuilder {
         }
     }
 
+    private static Material floorMaterial(int x, int z) {
+        return Math.floorMod(x * 31 + z * 17, 7) == 0
+                ? FLOOR_ACCENT
+                : FLOOR_MATERIAL;
+    }
+
+    /**
+     * Les six passages sont recreusés après les volumes : les intersections de
+     * murs ne peuvent donc jamais reboucher une entrée selon l'ordre des tâches.
+     */
+    private static void buildOpenings(
+            Queue<Runnable> queue,
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry) {
+        int feetY = geometry.floorY() + 1;
+        for (Opening opening : geometry.openings()) {
+            queue.add(() -> {
+                for (int x = opening.rect().minX();
+                     x <= opening.rect().maxX();
+                     x++) {
+                    for (int z = opening.rect().minZ();
+                         z <= opening.rect().maxZ();
+                         z++) {
+                        for (int y = feetY; y <= feetY + 2; y++) {
+                            setBlock.set(x, y, z, Material.AIR);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     private static void buildStaircase(
             Queue<Runnable> queue,
             World world,
             TerrainManager.SetBlock setBlock,
             Geometry geometry) {
-        int stairMinX = geometry.centerX() + 5;
-        int stairMaxX = stairMinX + STAIR_WIDTH - 1;
-
-        for (int step = 0; step < STAIR_STEPS; step++) {
-            int stairZ = geometry.stairStartZ() + step;
+        for (int step = 0; step < geometry.stairSteps(); step++) {
+            int stairZ = geometry.stairStartZ() - step;
             int stairY = geometry.baseY() - step;
             int currentStep = step;
+            boolean openExit = currentStep >= geometry.stairSteps()
+                    - STAIR_OPEN_EXIT_STEPS;
 
             queue.add(() -> {
-                /*
-                 * Deux couches extérieures et un parement intérieur forment un
-                 * tunnel continu. Le profil suit la pente pour ne jamais
-                 * conserver de poche naturelle ouverte sur l'escalier.
-                 */
-                for (int x = stairMinX - 2;
-                     x <= stairMaxX + 2;
+                buildStairSupport(setBlock, geometry, stairY, stairZ);
+                if (!openExit) {
+                    buildEnclosedStairSection(
+                            setBlock,
+                            geometry,
+                            stairY,
+                            stairZ,
+                            currentStep
+                    );
+                } else {
+                    for (int y = stairY; y <= stairY + 3; y++) {
+                        setBlock.set(
+                                geometry.stairMinX() - 1,
+                                y,
+                                stairZ,
+                                y == stairY ? Material.SMOOTH_QUARTZ : Material.AIR
+                        );
+                        setBlock.set(
+                                geometry.stairMaxX() + 1,
+                                y,
+                                stairZ,
+                                y == stairY ? Material.SMOOTH_QUARTZ : Material.AIR
+                        );
+                    }
+                }
+
+                for (int x = geometry.stairMinX();
+                     x <= geometry.stairMaxX();
                      x++) {
-                    setBlock.set(
-                            x,
-                            stairY - 1,
-                            stairZ,
-                            Material.OBSIDIAN
-                    );
-                    setBlock.set(
-                            x,
-                            stairY + 4,
-                            stairZ,
-                            Material.OBSIDIAN
-                    );
-                }
-                for (int y = stairY; y <= stairY + 4; y++) {
-                    setBlock.set(
-                            stairMinX - 2,
-                            y,
-                            stairZ,
-                            Material.OBSIDIAN
-                    );
-                    setBlock.set(
-                            stairMaxX + 2,
-                            y,
-                            stairZ,
-                            Material.OBSIDIAN
-                    );
-                }
-                for (int y = stairY; y <= stairY + 3; y++) {
-                    Material wall = currentStep % 5 == 2
-                            && y == stairY + 2
-                            ? Material.SEA_LANTERN
-                            : y == stairY + 3
-                            ? Material.GOLD_BLOCK
-                            : Material.SMOOTH_QUARTZ;
-                    setBlock.set(stairMinX - 1, y, stairZ, wall);
-                    setBlock.set(stairMaxX + 1, y, stairZ, wall);
-                }
-                for (int x = stairMinX; x <= stairMaxX; x++) {
-                    setBlock.set(
-                            x,
-                            stairY + 3,
-                            stairZ,
-                            currentStep % 6 == 0
-                                    ? Material.GOLD_BLOCK
-                                    : Material.SMOOTH_QUARTZ
-                    );
-                    setBlock.set(x, stairY + 1, stairZ, Material.AIR);
-                    setBlock.set(x, stairY + 2, stairZ, Material.AIR);
-                    setBlock.set(
-                            x,
-                            stairY,
-                            stairZ,
-                            Material.QUARTZ_STAIRS
-                    );
+                    for (int head = 1; head <= 3; head++) {
+                        setBlock.set(x, stairY + head, stairZ, Material.AIR);
+                    }
+                    setBlock.set(x, stairY, stairZ, Material.QUARTZ_STAIRS);
                 }
             });
-
             queue.add(() -> {
-                for (int x = stairMinX; x <= stairMaxX; x++) {
-                    configureStair(
-                            world,
-                            x,
-                            stairY,
-                            stairZ,
-                            BlockFace.NORTH
-                    );
+                for (int x = geometry.stairMinX();
+                     x <= geometry.stairMaxX();
+                     x++) {
+                    configureStair(world, x, stairY, stairZ, BlockFace.SOUTH);
                 }
             });
         }
 
-        /*
-         * Arche visible au rez-de-chaussée : elle identifie l'accès royal sans
-         * ajouter de porte susceptible de bloquer le pathfinding de l'escalier.
-         */
-        int archZ = geometry.stairStartZ() - 1;
-        for (int x = stairMinX - 1; x <= stairMaxX + 1; x++) {
-            int archX = x;
-            queue.add(() -> setBlock.set(
-                    archX,
-                    geometry.baseY() + 3,
-                    archZ,
-                    archX == stairMinX - 1
-                            || archX == stairMaxX + 1
-                            ? Material.GOLD_BLOCK
-                            : Material.CHISELED_QUARTZ_BLOCK
-            ));
+        buildOpenTopArch(queue, setBlock, geometry);
+        buildBottomLanding(queue, setBlock, geometry);
+    }
+
+    private static void buildStairSupport(
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry,
+            int stairY,
+            int stairZ) {
+        for (int x = geometry.stairMinX() - 1;
+             x <= geometry.stairMaxX() + 1;
+             x++) {
+            setBlock.set(x, stairY - 1, stairZ, Material.OBSIDIAN);
         }
-        for (int y = geometry.baseY() + 1;
-             y <= geometry.baseY() + 2;
-             y++) {
-            int archY = y;
-            queue.add(() -> {
-                setBlock.set(
-                        stairMinX - 1,
-                        archY,
-                        archZ,
-                        Material.QUARTZ_PILLAR
-                );
-                setBlock.set(
-                        stairMaxX + 1,
-                        archY,
-                        archZ,
-                        Material.QUARTZ_PILLAR
-                );
-            });
+    }
+
+    private static void buildEnclosedStairSection(
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry,
+            int stairY,
+            int stairZ,
+            int step) {
+        for (int y = stairY; y <= stairY + 4; y++) {
+            Material wall;
+            if (y == stairY || y == stairY + 4) {
+                wall = Material.OBSIDIAN;
+            } else if (step % 3 == 1 && y == stairY + 2) {
+                wall = Material.SEA_LANTERN;
+            } else if (y == stairY + 3) {
+                wall = Material.GOLD_BLOCK;
+            } else {
+                wall = Material.SMOOTH_QUARTZ;
+            }
+            setBlock.set(geometry.stairMinX() - 1, y, stairZ, wall);
+            setBlock.set(geometry.stairMaxX() + 1, y, stairZ, wall);
         }
+        for (int x = geometry.stairMinX();
+             x <= geometry.stairMaxX();
+             x++) {
+            setBlock.set(
+                    x,
+                    stairY + 4,
+                    stairZ,
+                    step % 4 == 0 ? Material.SEA_LANTERN : Material.SMOOTH_QUARTZ
+            );
+        }
+    }
+
+    private static void buildOpenTopArch(
+            Queue<Runnable> queue,
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry) {
+        int archZ = geometry.stairStartZ() + 1;
+        queue.add(() -> {
+            for (int x = geometry.stairMinX() - 1;
+                 x <= geometry.stairMaxX() + 1;
+                 x++) {
+                setBlock.set(x, geometry.baseY(), archZ, Material.CHISELED_QUARTZ_BLOCK);
+                for (int y = geometry.baseY() + 1;
+                     y <= geometry.baseY() + 3;
+                     y++) {
+                    setBlock.set(x, y, archZ, Material.AIR);
+                }
+            }
+            for (int y = geometry.baseY() + 1;
+                 y <= geometry.baseY() + 3;
+                 y++) {
+                Material material = y == geometry.baseY() + 2
+                        ? Material.SEA_LANTERN
+                        : Material.QUARTZ_PILLAR;
+                setBlock.set(geometry.stairMinX() - 1, y, archZ, material);
+                setBlock.set(geometry.stairMaxX() + 1, y, archZ, material);
+            }
+            for (int x = geometry.stairMinX() - 1;
+                 x <= geometry.stairMaxX() + 1;
+                 x++) {
+                setBlock.set(
+                        x,
+                        geometry.baseY() + 4,
+                        archZ,
+                        x == geometry.stairMinX() - 1
+                                || x == geometry.stairMaxX() + 1
+                                ? Material.GOLD_BLOCK
+                                : Material.CHISELED_QUARTZ_BLOCK
+                );
+            }
+        });
+    }
+
+    private static void buildBottomLanding(
+            Queue<Runnable> queue,
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry) {
+        queue.add(() -> {
+            for (int x = geometry.stairMinX();
+                 x <= geometry.stairMaxX();
+                 x++) {
+                setBlock.set(x, geometry.floorY(), geometry.southWallZ(), FLOOR_MATERIAL);
+                for (int y = geometry.floorY() + 1;
+                     y <= geometry.floorY() + 3;
+                     y++) {
+                    setBlock.set(x, y, geometry.southWallZ(), Material.AIR);
+                }
+            }
+        });
     }
 
     private static void configureStair(World world,
@@ -538,152 +437,186 @@ public final class TreasuryBuilder {
         block.setBlockData(stairs, false);
     }
 
-    private static void buildVaultDoor(
+    /**
+     * Je reprends l'esprit du plan avec des murs en pierre, un sol gris clair,
+     * des couronnements, des torches murales et une lumière de plafond sûre.
+     */
+    private static void decorateComplex(
             Queue<Runnable> queue,
             World world,
             TerrainManager.SetBlock setBlock,
             Geometry geometry) {
-        int minPassageX = geometry.centerX() - 2;
-        int maxPassageX = geometry.centerX() + 1;
-        int lowerY = geometry.interiorFloorY() + 1;
-
-        for (int x = minPassageX; x <= maxPassageX; x++) {
-            for (int z = geometry.innerSouthZ();
-                 z <= geometry.outerMaxZ() + 1;
-                 z++) {
-                for (int y = lowerY; y <= lowerY + 4; y++) {
-                    int carveX = x;
-                    int carveY = y;
-                    int carveZ = z;
-                    queue.add(() -> setBlock.set(
-                            carveX,
-                            carveY,
-                            carveZ,
-                            Material.AIR
-                    ));
-                }
-            }
+        for (Room room : geometry.rooms()) {
+            decorateRoom(queue, world, setBlock, geometry, room);
         }
-
-        for (int z = geometry.innerSouthZ();
-             z <= geometry.outerMaxZ() + 1;
-             z++) {
-            int frameZ = z;
-            queue.add(() -> {
-                for (int y = lowerY; y <= lowerY + 4; y++) {
-                    setBlock.set(
-                            minPassageX - 1,
-                            y,
-                            frameZ,
-                            y == lowerY + 3
-                                    ? Material.GOLD_BLOCK
-                                    : Material.OBSIDIAN
-                    );
-                    setBlock.set(
-                            maxPassageX + 1,
-                            y,
-                            frameZ,
-                            y == lowerY + 3
-                                    ? Material.GOLD_BLOCK
-                                    : Material.OBSIDIAN
-                    );
-                }
-                for (int x = minPassageX - 1;
-                     x <= maxPassageX + 1;
-                     x++) {
-                    setBlock.set(
-                            x,
-                            lowerY + 4,
-                            frameZ,
-                            Material.OBSIDIAN
-                    );
-                }
-            });
-        }
-
-        int doorZ = geometry.innerSouthZ();
-        placeDoor(
-                queue,
-                world,
-                setBlock,
-                geometry.centerX() - 1,
-                lowerY,
-                doorZ,
-                Door.Hinge.LEFT
-        );
-        placeDoor(
-                queue,
-                world,
-                setBlock,
-                geometry.centerX(),
-                lowerY,
-                doorZ,
-                Door.Hinge.RIGHT
-        );
-
-        queue.add(() -> {
-            for (int x = geometry.centerX() - 2;
-                 x <= geometry.centerX() + 1;
-                 x++) {
-                setBlock.set(
-                        x,
-                        lowerY + 3,
-                        doorZ,
-                        Material.GOLD_BLOCK
-                );
-            }
-        });
+        decorateCorridor(queue, world, setBlock, geometry);
     }
 
-    private static void placeDoor(
+    private static void decorateRoom(
+            Queue<Runnable> queue,
+            World world,
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry,
+            Room room) {
+        Rect interior = room.interior();
+        int lightY = geometry.floorY() + 4;
+        int ceilingLightY = geometry.roomCeilingY();
+
+        if (room == geometry.mainRoom()) {
+            for (int offset : new int[]{12, 37}) {
+                int x = interior.minX() + offset;
+                placeWallTorch(
+                        queue,
+                        world,
+                        setBlock,
+                        x,
+                        lightY,
+                        interior.maxZ(),
+                        BlockFace.NORTH
+                );
+                placeWallTorch(
+                        queue,
+                        world,
+                        setBlock,
+                        x,
+                        lightY,
+                        interior.minZ(),
+                        BlockFace.SOUTH
+                );
+            }
+        }
+
+        int[] zOffsets = room == geometry.mainRoom()
+                ? new int[]{9, 24, 39}
+                : new int[]{4, 15};
+        for (int offset : zOffsets) {
+            int z = interior.minZ() + offset;
+            placeWallTorch(
+                    queue,
+                    world,
+                    setBlock,
+                    interior.minX(),
+                    lightY,
+                    z,
+                    BlockFace.EAST
+            );
+            placeWallTorch(
+                    queue,
+                    world,
+                    setBlock,
+                    interior.maxX(),
+                    lightY,
+                    z,
+                    BlockFace.WEST
+            );
+        }
+
+        for (int x = interior.minX() + 6;
+             x <= interior.maxX() - 6;
+             x += 9) {
+            for (int z = interior.minZ() + 5;
+                 z <= interior.maxZ() - 5;
+                 z += 9) {
+                int lightX = x;
+                int lightZ = z;
+                queue.add(() -> setBlock.set(
+                        lightX,
+                        ceilingLightY,
+                        lightZ,
+                        Material.SEA_LANTERN
+                ));
+            }
+        }
+
+        // À quinze blocs du sol, les lanternes éclairent la voûte seulement.
+        // Je place une lumière invisible au centre de chaque carré de 8 blocs.
+        for (int x = interior.minX(); x <= interior.maxX(); x += 8) {
+            for (int z = interior.minZ(); z <= interior.maxZ(); z += 8) {
+                int lightX = (x + Math.min(x + 7, interior.maxX())) >> 1;
+                int lightZ = (z + Math.min(z + 7, interior.maxZ())) >> 1;
+                queue.add(() -> setBlock.set(
+                        lightX, geometry.floorY() + 3, lightZ, Material.LIGHT
+                ));
+            }
+        }
+    }
+
+    private static void decorateCorridor(
+            Queue<Runnable> queue,
+            World world,
+            TerrainManager.SetBlock setBlock,
+            Geometry geometry) {
+        Rect corridor = geometry.corridor();
+        int torchY = geometry.floorY() + 3;
+        for (int z = corridor.maxZ() - 9;
+             z >= corridor.minZ() + 8;
+             z -= 18) {
+            int torchZ = z;
+            placeWallTorch(
+                    queue,
+                    world,
+                    setBlock,
+                    corridor.minX(),
+                    torchY,
+                    torchZ,
+                    BlockFace.EAST
+            );
+            placeWallTorch(
+                    queue,
+                    world,
+                    setBlock,
+                    corridor.maxX(),
+                    torchY,
+                    torchZ,
+                    BlockFace.WEST
+            );
+        }
+
+        for (int z = corridor.minZ() + 5;
+             z <= corridor.maxZ() - 5;
+             z += 10) {
+            int lightZ = z;
+            queue.add(() -> {
+                setBlock.set(
+                        geometry.axisX() - 1,
+                        geometry.corridorCeilingY(),
+                        lightZ,
+                        Material.SEA_LANTERN
+                );
+                setBlock.set(
+                        geometry.axisX(),
+                        geometry.corridorCeilingY(),
+                        lightZ,
+                        Material.SEA_LANTERN
+                );
+            });
+        }
+    }
+
+    private static void placeWallTorch(
             Queue<Runnable> queue,
             World world,
             TerrainManager.SetBlock setBlock,
             int x,
-            int lowerY,
+            int y,
             int z,
-            Door.Hinge hinge) {
-        queue.add(() -> {
-            setBlock.set(x, lowerY, z, Material.IRON_DOOR);
-            setBlock.set(x, lowerY + 1, z, Material.IRON_DOOR);
-        });
-        queue.add(() -> {
-            configureDoorHalf(
-                    world,
-                    x,
-                    lowerY,
-                    z,
-                    Bisected.Half.BOTTOM,
-                    hinge
-            );
-            configureDoorHalf(
-                    world,
-                    x,
-                    lowerY + 1,
-                    z,
-                    Bisected.Half.TOP,
-                    hinge
-            );
-        });
+            BlockFace facing) {
+        queue.add(() -> setBlock.set(x, y, z, Material.WALL_TORCH));
+        queue.add(() -> configureWallTorch(world, x, y, z, facing));
     }
 
-    private static void configureDoorHalf(
+    private static void configureWallTorch(
             World world,
             int x,
             int y,
             int z,
-            Bisected.Half half,
-            Door.Hinge hinge) {
+            BlockFace facing) {
         Block block = world.getBlockAt(x, y, z);
-        if (!(block.getBlockData() instanceof Door door)) {
+        if (!(block.getBlockData() instanceof Directional directional)) {
             return;
         }
-        door.setFacing(BlockFace.SOUTH);
-        door.setHalf(half);
-        door.setHinge(hinge);
-        door.setOpen(false);
-        door.setPowered(false);
-        block.setBlockData(door, false);
+        directional.setFacing(facing);
+        block.setBlockData(directional, false);
     }
 
     private static List<VillageTreasury.BlockPoint> buildChestGalleries(
@@ -692,61 +625,43 @@ public final class TreasuryBuilder {
             TerrainManager.SetBlock setBlock,
             Geometry geometry) {
         List<ChestPlacement> placements = new ArrayList<>();
-        int chestY = geometry.interiorFloorY() + 1;
-
-        int[] rowXOffsets = {-14, -10, -6, 6, 10, 14};
-        int[] rowZOffsets = {-10, -6, -2, 2, 6, 10};
-        for (int xOffset : rowXOffsets) {
-            for (int zOffset : rowZOffsets) {
+        for (Room room : geometry.rooms()) {
+            Rect interior = room.interior();
+            int[] chestX = {
+                    interior.minX() + 4,
+                    interior.minX() + 10,
+                    interior.minX() + 16,
+                    interior.maxX() - 16,
+                    interior.maxX() - 10,
+                    interior.maxX() - 4
+            };
+            int northZ = interior.minZ() + 3;
+            int southZ = interior.maxZ() - 3;
+            for (int x : chestX) {
                 placements.add(new ChestPlacement(
-                        geometry.centerX() + xOffset,
-                        chestY,
-                        geometry.roomCenterZ() + zOffset,
-                        xOffset < 0 ? BlockFace.EAST : BlockFace.WEST
+                        x,
+                        geometry.floorY() + 1,
+                        northZ,
+                        BlockFace.SOUTH,
+                        room.kind()
+                ));
+                placements.add(new ChestPlacement(
+                        x,
+                        geometry.floorY() + 1,
+                        southZ,
+                        BlockFace.NORTH,
+                        room.kind()
                 ));
             }
         }
 
-        int[] sideZOffsets = {-10, -6, -2, 2, 6, 10};
-        for (int zOffset : sideZOffsets) {
-            placements.add(new ChestPlacement(
-                    geometry.centerX() - 17,
-                    chestY,
-                    geometry.roomCenterZ() + zOffset,
-                    BlockFace.EAST
-            ));
-            placements.add(new ChestPlacement(
-                    geometry.centerX() + 17,
-                    chestY,
-                    geometry.roomCenterZ() + zOffset,
-                    BlockFace.WEST
-            ));
-        }
-
-        int[] endXOffsets = {-14, -10, -6, 6, 10, 14};
-        for (int xOffset : endXOffsets) {
-            placements.add(new ChestPlacement(
-                    geometry.centerX() + xOffset,
-                    chestY,
-                    geometry.roomCenterZ() - 13,
-                    BlockFace.SOUTH
-            ));
-            placements.add(new ChestPlacement(
-                    geometry.centerX() + xOffset,
-                    chestY,
-                    geometry.roomCenterZ() + 13,
-                    BlockFace.NORTH
-            ));
-        }
-
         Set<VillageTreasury.BlockPoint> points = new LinkedHashSet<>();
         for (ChestPlacement placement : placements) {
-            VillageTreasury.BlockPoint point =
-                    new VillageTreasury.BlockPoint(
-                            placement.x(),
-                            placement.y(),
-                            placement.z()
-                    );
+            VillageTreasury.BlockPoint point = new VillageTreasury.BlockPoint(
+                    placement.x(),
+                    placement.y(),
+                    placement.z()
+            );
             if (!points.add(point)) {
                 continue;
             }
@@ -755,7 +670,7 @@ public final class TreasuryBuilder {
                         placement.x(),
                         placement.y() - 1,
                         placement.z(),
-                        Material.GOLD_BLOCK
+                        storageFloor(placement.roomKind())
                 );
                 setBlock.set(
                         placement.x(),
@@ -781,6 +696,16 @@ public final class TreasuryBuilder {
         return List.copyOf(points);
     }
 
+    private static Material storageFloor(RoomKind kind) {
+        return switch (kind) {
+            case CONSTRUCTION -> Material.GOLD_BLOCK;
+            case MIXED -> Material.COPPER_BLOCK;
+            case NATURAL -> Material.EMERALD_BLOCK;
+            case OTHER -> Material.LAPIS_BLOCK;
+            case VALUABLES -> Material.DIAMOND_BLOCK;
+        };
+    }
+
     private static void configureChest(World world,
                                        int x,
                                        int y,
@@ -799,38 +724,23 @@ public final class TreasuryBuilder {
             Queue<Runnable> queue,
             TerrainManager.SetBlock setBlock,
             Geometry geometry) {
-        VillageTreasury.BlockPoint point =
-                new VillageTreasury.BlockPoint(
-                        geometry.centerX(),
-                        geometry.interiorFloorY() + 1,
-                        geometry.roomCenterZ()
-                );
+        VillageTreasury.BlockPoint point = new VillageTreasury.BlockPoint(
+                geometry.axisX() - 1,
+                geometry.floorY() + 1,
+                geometry.mainRoom().interior().centerZ()
+        );
         queue.add(() -> {
-            setBlock.set(
-                    point.x(),
-                    point.y() - 1,
-                    point.z(),
-                    Material.GOLD_BLOCK
-            );
-            setBlock.set(
-                    point.x(),
-                    point.y(),
-                    point.z(),
-                    Material.LECTERN
-            );
+            setBlock.set(point.x(), point.y() - 1, point.z(), Material.GOLD_BLOCK);
+            setBlock.set(point.x(), point.y(), point.z(), Material.LECTERN);
         });
-        queue.add(() -> configureLedger(
-                geometry,
-                point
-        ));
+        queue.add(() -> configureLedger(geometry, point));
         return point;
     }
 
     private static void configureLedger(
             Geometry geometry,
             VillageTreasury.BlockPoint point) {
-        World world = geometry.world();
-        Block block = world.getBlockAt(point.x(), point.y(), point.z());
+        Block block = geometry.world().getBlockAt(point.x(), point.y(), point.z());
         if (!(block.getState() instanceof Lectern lectern)) {
             return;
         }
@@ -844,26 +754,23 @@ public final class TreasuryBuilder {
                     ChatColor.GOLD + "" + ChatColor.BOLD
                             + "SALLE DES COFFRES\n\n"
                             + ChatColor.BLACK
-                            + "Cette chambre forte appartient au roi qui a "
-                            + "fondé la ville avec /village.",
+                            + "Cette réserve appartient au roi qui a fondé "
+                            + "la ville avec /village.",
                     ChatColor.DARK_RED + "" + ChatColor.BOLD
                             + "IMPÔT ROYAL\n\n"
                             + ChatColor.BLACK
-                            + "Une ressource entièrement aléatoire est "
-                            + "collectée automatiquement à des intervalles "
-                            + "aléatoires configurés par le serveur.",
+                            + "Une ressource aléatoire est collectée aux "
+                            + "intervalles configurés par le serveur.",
                     ChatColor.DARK_GREEN + "" + ChatColor.BOLD
-                            + "TRÉSOR\n\n"
+                            + "CINQ RÉSERVES\n\n"
                             + ChatColor.BLACK
-                            + "Les coffres se remplissent lentement. Blocs, "
-                            + "outils, potions, œufs et même spawners peuvent "
-                            + "rejoindre les réserves.",
+                            + "Construction, ressources, équipement, redstone "
+                            + "et objets précieux disposent de leur salle.",
                     ChatColor.DARK_BLUE + "" + ChatColor.BOLD
                             + "GARDE ROYALE\n\n"
                             + ChatColor.BLACK
-                            + "Quatre sentinelles tiennent leur poste. Elles "
-                            + "ne quittent la salle que pour repousser une "
-                            + "menace immédiate."
+                            + "Quatre sentinelles protègent le registre et les "
+                            + "soixante coffres de la couronne."
             );
             book.setItemMeta(meta);
         }
@@ -871,107 +778,30 @@ public final class TreasuryBuilder {
         lectern.update(true, false);
     }
 
-    private static void decorateCarpetsAndLighting(
-            Queue<Runnable> queue,
-            TerrainManager.SetBlock setBlock,
-            Geometry geometry,
-            VillageTreasury.BlockPoint ledger) {
-        int carpetY = geometry.interiorFloorY() + 1;
-
-        for (int z = geometry.roomCenterZ() - 11;
-             z <= geometry.roomCenterZ() + 11;
-             z++) {
-            for (int x = geometry.centerX() - 2;
-                 x <= geometry.centerX() + 2;
-                 x++) {
-                if (x == ledger.x() && z == ledger.z()) {
-                    continue;
-                }
-                int carpetX = x;
-                int carpetZ = z;
-                queue.add(() -> setBlock.set(
-                        carpetX,
-                        carpetY,
-                        carpetZ,
-                        Math.abs(carpetX - geometry.centerX()) == 2
-                                ? Material.YELLOW_CARPET
-                                : Material.RED_CARPET
-                ));
-            }
-        }
-
-        for (int x = geometry.centerX() - 15;
-             x <= geometry.centerX() + 15;
-             x++) {
-            if (Math.abs(x - geometry.centerX()) <= 2) {
-                continue;
-            }
-            int carpetX = x;
-            queue.add(() -> setBlock.set(
-                    carpetX,
-                    carpetY,
-                    geometry.roomCenterZ(),
-                    Math.floorMod(carpetX - geometry.centerX(), 4) == 0
-                            ? Material.YELLOW_CARPET
-                            : Material.RED_CARPET
-            ));
-        }
-
-        int[][] lightOffsets = {
-                {-4, -8},
-                {4, -8},
-                {-4, 8},
-                {4, 8}
-        };
-        for (int[] offset : lightOffsets) {
-            int x = geometry.centerX() + offset[0];
-            int z = geometry.roomCenterZ() + offset[1];
-            queue.add(() -> {
-                setBlock.set(
-                        x,
-                        geometry.interiorCeilingY() - 2,
-                        z,
-                        Material.CHAIN
-                );
-                setBlock.set(
-                        x,
-                        geometry.interiorCeilingY() - 3,
-                        z,
-                        Material.LANTERN
-                );
-            });
-        }
-    }
-
     private static List<Location> guardAnchors(
             World world,
             Geometry geometry) {
-        double y = geometry.interiorFloorY() + 1.0D;
+        double y = geometry.floorY() + 1.0D;
+        int centerZ = geometry.mainRoom().interior().centerZ();
         return List.of(
-                new Location(
-                        world,
-                        geometry.centerX() - 3 + 0.5D,
-                        y,
-                        geometry.roomCenterZ() + 10 + 0.5D
-                ),
-                new Location(
-                        world,
-                        geometry.centerX() + 3 + 0.5D,
-                        y,
-                        geometry.roomCenterZ() + 10 + 0.5D
-                ),
-                new Location(
-                        world,
-                        geometry.centerX() - 3 + 0.5D,
-                        y,
-                        geometry.roomCenterZ() - 6 + 0.5D
-                ),
-                new Location(
-                        world,
-                        geometry.centerX() + 3 + 0.5D,
-                        y,
-                        geometry.roomCenterZ() - 6 + 0.5D
-                )
+                new Location(world, geometry.axisX() - 5.5D, y, centerZ + 5.5D),
+                new Location(world, geometry.axisX() + 3.5D, y, centerZ + 5.5D),
+                new Location(world, geometry.axisX() - 5.5D, y, centerZ - 4.5D),
+                new Location(world, geometry.axisX() + 3.5D, y, centerZ - 4.5D)
+        );
+    }
+
+    private static VillageTreasury.Cuboid cuboid(
+            Rect rect,
+            int minY,
+            int maxY) {
+        return VillageTreasury.Cuboid.normalized(
+                rect.minX(),
+                rect.maxX(),
+                minY,
+                maxY,
+                rect.minZ(),
+                rect.maxZ()
         );
     }
 
@@ -986,23 +816,18 @@ public final class TreasuryBuilder {
 
         public Plan {
             Objects.requireNonNull(roomBounds, "roomBounds");
-            protectedZones = List.copyOf(
-                    Objects.requireNonNull(
-                            protectedZones,
-                            "protectedZones"
-                    )
-            );
-            containers = List.copyOf(
-                    Objects.requireNonNull(containers, "containers")
-            );
+            protectedZones = List.copyOf(Objects.requireNonNull(
+                    protectedZones,
+                    "protectedZones"
+            ));
+            containers = List.copyOf(Objects.requireNonNull(
+                    containers,
+                    "containers"
+            ));
             Objects.requireNonNull(ledger, "ledger");
-            doors = List.copyOf(
-                    Objects.requireNonNull(doors, "doors")
-            );
-            if (containers.size()
-                    != VillageTreasury.REQUIRED_CONTAINER_COUNT
-                    || doors.size()
-                    != VillageTreasury.REQUIRED_DOOR_COUNT) {
+            doors = List.copyOf(Objects.requireNonNull(doors, "doors"));
+            if (containers.size() != VillageTreasury.REQUIRED_CONTAINER_COUNT
+                    || !doors.isEmpty()) {
                 throw new IllegalArgumentException(
                         "Plan de chambre forte incomplet."
                 );
@@ -1017,93 +842,242 @@ public final class TreasuryBuilder {
                     clonedAnchors.add(anchor.clone());
                 }
             }
-            if (clonedAnchors.size()
-                    != VillageTreasury.REQUIRED_GUARD_COUNT) {
+            if (clonedAnchors.size() != VillageTreasury.REQUIRED_GUARD_COUNT) {
                 throw new IllegalArgumentException(
                         "La chambre forte exige quatre postes de garde."
                 );
             }
             guardAnchors = List.copyOf(clonedAnchors);
-            roomAnchor = Objects.requireNonNull(
-                    roomAnchor,
-                    "roomAnchor"
-            ).clone();
+            roomAnchor = Objects.requireNonNull(roomAnchor, "roomAnchor").clone();
         }
+    }
+
+    private enum RoomKind {
+        CONSTRUCTION,
+        MIXED,
+        NATURAL,
+        OTHER,
+        VALUABLES
+    }
+
+    private record Rect(int minX, int maxX, int minZ, int maxZ) {
+
+        private Rect {
+            if (minX > maxX || minZ > maxZ) {
+                throw new IllegalArgumentException("Rectangle inversé.");
+            }
+        }
+
+        private int width() {
+            return maxX - minX + 1;
+        }
+
+        private int depth() {
+            return maxZ - minZ + 1;
+        }
+
+        private int centerZ() {
+            return Math.floorDiv(minZ + maxZ, 2);
+        }
+
+        private boolean contains(int x, int z) {
+            return x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+        }
+
+        private Rect expand(int amount) {
+            return new Rect(
+                    minX - amount,
+                    maxX + amount,
+                    minZ - amount,
+                    maxZ + amount
+            );
+        }
+    }
+
+    private record Room(RoomKind kind, Rect interior) {
+    }
+
+    private record Opening(Rect rect) {
     }
 
     private record ChestPlacement(
             int x,
             int y,
             int z,
-            BlockFace facing) {
+            BlockFace facing,
+            RoomKind roomKind) {
     }
 
     private record Geometry(
             World world,
-            int centerX,
-            int roomCenterZ,
+            int axisX,
             int baseY,
-            int outerMinX,
-            int outerMaxX,
-            int outerMinZ,
-            int outerMaxZ,
-            int outerFloorY,
-            int outerCeilingY,
-            int innerMinX,
-            int innerMaxX,
-            int innerMinZ,
-            int innerMaxZ,
-            int interiorFloorY,
-            int interiorCeilingY,
-            int innerSouthZ,
+            int floorY,
+            int roomCeilingY,
+            int corridorCeilingY,
+            int southWallZ,
+            Rect corridor,
+            Room mainRoom,
+            List<Room> rooms,
+            List<Opening> openings,
+            Rect envelope,
+            int stairMinX,
+            int stairMaxX,
             int stairStartZ,
-            int stairEndZ) {
+            int stairEndZ,
+            int stairSteps) {
+
+        private Geometry {
+            rooms = List.copyOf(rooms);
+            openings = List.copyOf(openings);
+        }
 
         private static Geometry from(
                 World world,
-                int centerX,
+                int villageCenterX,
                 int villageCenterZ,
                 int radiusZ,
                 int baseY) {
             int safeRadiusZ = Math.max(4, radiusZ);
             int bodySouthZ = villageCenterZ - safeRadiusZ + 1;
-            int bodyNorthZ = bodySouthZ - BODY_DEPTH + 1;
-            int roomCenterZ = (bodyNorthZ + bodySouthZ) / 2;
+            int stairStartZ = bodySouthZ
+                    + STAIR_START_Z_FROM_BODY_SOUTH;
+            int floorY = baseY + FLOOR_OFFSET;
+            int stairSteps = baseY - (floorY + 1) + 1;
+            int stairEndZ = stairStartZ - stairSteps + 1;
+            int southWallZ = stairEndZ - 1;
 
-            int outerMinX = centerX - OUTER_HALF_WIDTH;
-            int outerMaxX = centerX + OUTER_HALF_WIDTH;
-            int outerMinZ = roomCenterZ - OUTER_HALF_DEPTH;
-            int outerMaxZ = roomCenterZ + OUTER_HALF_DEPTH;
-            int outerFloorY = baseY + OUTER_FLOOR_OFFSET;
-            int outerCeilingY = baseY + OUTER_CEILING_OFFSET;
-            int innerMinX = outerMinX + SHELL_THICKNESS;
-            int innerMaxX = outerMaxX - SHELL_THICKNESS;
-            int innerMinZ = outerMinZ + SHELL_THICKNESS;
-            int innerMaxZ = outerMaxZ - SHELL_THICKNESS;
-            int stairStartZ = bodySouthZ - 4;
-            int stairEndZ = stairStartZ + STAIR_STEPS - 1;
+            /*
+             * Je décale l'axe d'un demi-bloc afin que les deux cases centrales
+             * du plan coïncident exactement avec la volée ouest du donjon.
+             */
+            int axisX = villageCenterX - 3;
+            Rect corridor = new Rect(
+                    axisX - CORRIDOR_WIDTH / 2,
+                    axisX + CORRIDOR_WIDTH / 2 - 1,
+                    southWallZ - CORRIDOR_LENGTH,
+                    southWallZ - 1
+            );
+            Rect mainInterior = new Rect(
+                    axisX - MAIN_ROOM_WIDTH / 2,
+                    axisX + MAIN_ROOM_WIDTH / 2 - 1,
+                    southWallZ - CORRIDOR_LENGTH - MAIN_ROOM_DEPTH - 1,
+                    southWallZ - CORRIDOR_LENGTH - 2
+            );
+
+            int westMaxX = corridor.minX() - 2;
+            int eastMinX = corridor.maxX() + 2;
+            int southSideMinZ = southWallZ - 35;
+            int northSideMinZ = southWallZ - 75;
+            Room main = new Room(RoomKind.CONSTRUCTION, mainInterior);
+            Room mixed = new Room(
+                    RoomKind.MIXED,
+                    new Rect(
+                            westMaxX - SIDE_ROOM_WIDTH + 1,
+                            westMaxX,
+                            northSideMinZ,
+                            northSideMinZ + SIDE_ROOM_DEPTH - 1
+                    )
+            );
+            Room natural = new Room(
+                    RoomKind.NATURAL,
+                    new Rect(
+                            eastMinX,
+                            eastMinX + SIDE_ROOM_WIDTH - 1,
+                            northSideMinZ,
+                            northSideMinZ + SIDE_ROOM_DEPTH - 1
+                    )
+            );
+            Room other = new Room(
+                    RoomKind.OTHER,
+                    new Rect(
+                            westMaxX - SIDE_ROOM_WIDTH + 1,
+                            westMaxX,
+                            southSideMinZ,
+                            southSideMinZ + SIDE_ROOM_DEPTH - 1
+                    )
+            );
+            Room valuables = new Room(
+                    RoomKind.VALUABLES,
+                    new Rect(
+                            eastMinX,
+                            eastMinX + SIDE_ROOM_WIDTH - 1,
+                            southSideMinZ,
+                            southSideMinZ + SIDE_ROOM_DEPTH - 1
+                    )
+            );
+            List<Room> rooms = List.of(main, mixed, natural, other, valuables);
+
+            int openingMinX = axisX - 1;
+            List<Opening> openings = List.of(
+                    new Opening(new Rect(
+                            openingMinX,
+                            openingMinX + 1,
+                            southWallZ,
+                            southWallZ
+                    )),
+                    new Opening(new Rect(
+                            openingMinX,
+                            openingMinX + 1,
+                            corridor.minZ() - 1,
+                            corridor.minZ() - 1
+                    )),
+                    sideOpening(corridor.minX() - 1, northSideMinZ + 9),
+                    sideOpening(corridor.maxX() + 1, northSideMinZ + 9),
+                    sideOpening(corridor.minX() - 1, southSideMinZ + 9),
+                    sideOpening(corridor.maxX() + 1, southSideMinZ + 9)
+            );
+
+            Rect envelope = new Rect(
+                    mixed.interior().minX() - 1,
+                    natural.interior().maxX() + 1,
+                    mainInterior.minZ() - 1,
+                    southWallZ
+            );
+            int stairMinX = villageCenterX + STAIR_MIN_X_OFFSET;
+            int stairMaxX = stairMinX + STAIR_WIDTH - 1;
+
+            if (mainInterior.width() != MAIN_ROOM_WIDTH
+                    || mainInterior.depth() != MAIN_ROOM_DEPTH
+                    || corridor.width() != CORRIDOR_WIDTH
+                    || corridor.depth() != CORRIDOR_LENGTH
+                    || rooms.stream()
+                    .skip(1)
+                    .anyMatch(room -> room.interior().width()
+                            != SIDE_ROOM_WIDTH
+                            || room.interior().depth() != SIDE_ROOM_DEPTH)
+                    || stairSteps < 2
+                    || stairMinX != openingMinX
+                    || stairMaxX != openingMinX + 1
+                    || stairEndZ != southWallZ + 1) {
+                throw new IllegalStateException(
+                        "Géométrie invalide pour le plan du trésor."
+                );
+            }
 
             return new Geometry(
                     Objects.requireNonNull(world, "world"),
-                    centerX,
-                    roomCenterZ,
+                    axisX,
                     baseY,
-                    outerMinX,
-                    outerMaxX,
-                    outerMinZ,
-                    outerMaxZ,
-                    outerFloorY,
-                    outerCeilingY,
-                    innerMinX,
-                    innerMaxX,
-                    innerMinZ,
-                    innerMaxZ,
-                    outerFloorY + SHELL_THICKNESS,
-                    outerCeilingY - SHELL_THICKNESS,
-                    innerMaxZ,
+                    floorY,
+                    floorY + ROOM_CLEAR_HEIGHT + 1,
+                    floorY + CORRIDOR_CLEAR_HEIGHT + 1,
+                    southWallZ,
+                    corridor,
+                    main,
+                    rooms,
+                    openings,
+                    envelope,
+                    stairMinX,
+                    stairMaxX,
                     stairStartZ,
-                    stairEndZ
+                    stairEndZ,
+                    stairSteps
             );
+        }
+
+        private static Opening sideOpening(int x, int firstZ) {
+            return new Opening(new Rect(x, x, firstZ, firstZ + 1));
         }
     }
 }

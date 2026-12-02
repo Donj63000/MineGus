@@ -14,7 +14,6 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Golem;
@@ -27,6 +26,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.MerchantRecipe;
@@ -90,8 +90,8 @@ public final class Eleveur implements CommandExecutor, Listener {
     private final List<RanchSession> sessions = new ArrayList<>();
 
     // Fichier ranches.yml
-    private final File ranchFile;
-    private final YamlConfiguration ranchYaml;
+    private final SessionYamlStore ranches;
+    private final Map<String, RanchSession> restoringRanches = new HashMap<>();
 
     // Sélections en cours : (joueur) -> (coin1, coin2)
     private final Map<UUID, Selection> selections = new HashMap<>();
@@ -110,8 +110,8 @@ public final class Eleveur implements CommandExecutor, Listener {
         Bukkit.getPluginManager().registerEvents(this, plugin);
 
         // Préparer ranches.yml
-        ranchFile = new File(plugin.getDataFolder(), "ranches.yml");
-        ranchYaml = YamlConfiguration.loadConfiguration(ranchFile);
+        File ranchFile = new File(plugin.getDataFolder(), "ranches.yml");
+        ranches = new SessionYamlStore(ranchFile, "ranches", plugin.getLogger());
 
     }
 
@@ -301,6 +301,13 @@ public final class Eleveur implements CommandExecutor, Listener {
         RanchSession session = visible.get(index);
         session.stop();
         sessions.remove(session);
+        restoringRanches.entrySet().removeIf(entry -> {
+            if (entry.getValue() != session) {
+                return false;
+            }
+            ranches.restored(entry.getKey());
+            return true;
+        });
         saveAllSessions();
         player.sendMessage(ChatColor.YELLOW
                 + "Enclos #" + displayedIndex + " désactivé.");
@@ -557,31 +564,31 @@ public final class Eleveur implements CommandExecutor, Listener {
      * ============================================================
      */
     public void saveAllSessions() {
-        ranchYaml.set("ranches", null);
-        int index = 0;
-        for (RanchSession session : sessions) {
-            ranchYaml.createSection(
-                    "ranches." + index++,
-                    session.toMap()
-            );
-        }
-        YamlFiles.saveAtomically(
-                ranchYaml,
-                ranchFile,
-                plugin.getLogger(),
-                "ranches.yml"
-        );
+        ranches.save(sessions.stream()
+                .filter(session -> !restoringRanches.containsValue(session))
+                .map(RanchSession::toMap));
     }
 
     public void loadSavedSessions() {
-        ConfigurationSection root =
-                ranchYaml.getConfigurationSection("ranches");
+        loadSavedSessions(null);
+    }
+
+    @EventHandler
+    public void onWorldLoad(WorldLoadEvent event) {
+        loadSavedSessions(event.getWorld().getUID());
+    }
+
+    private void loadSavedSessions(UUID loadedWorld) {
+        ConfigurationSection root = ranches.pendingEntries();
         if (root == null) {
             return;
         }
 
         int loaded = 0;
         for (String key : root.getKeys(false)) {
+            if (restoringRanches.containsKey(key)) {
+                continue;
+            }
             if (sessions.size() >= MAX_ACTIVE_RANCHES) {
                 plugin.getLogger().warning(
                         "[Eleveur] Limite de " + MAX_ACTIVE_RANCHES
@@ -598,6 +605,9 @@ public final class Eleveur implements CommandExecutor, Listener {
 
             try {
                 UUID worldId = parseUuid(section.getString("world"));
+                if (loadedWorld != null && !loadedWorld.equals(worldId)) {
+                    continue;
+                }
                 World world = worldId == null
                         ? null
                         : Bukkit.getWorld(worldId);
@@ -679,10 +689,15 @@ public final class Eleveur implements CommandExecutor, Listener {
                     );
                 }
 
-                sessions.add(session);
                 Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                    restoringRanches.remove(key);
+                    if (!sessions.contains(session) || Bukkit.getWorld(worldId) != world) {
+                        sessions.remove(session);
+                        return;
+                    }
                     try {
                         session.start();
+                        ranches.restored(key);
                     } catch (RuntimeException failure) {
                         sessions.remove(session);
                         session.stop();
@@ -693,6 +708,8 @@ public final class Eleveur implements CommandExecutor, Listener {
                         );
                     }
                 }, 20L);
+                restoringRanches.put(key, session);
+                sessions.add(session);
                 loaded++;
             } catch (RuntimeException failure) {
                 plugin.getLogger().log(

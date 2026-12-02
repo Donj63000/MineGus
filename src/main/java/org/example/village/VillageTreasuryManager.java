@@ -65,6 +65,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalDouble;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
@@ -215,6 +216,21 @@ public final class VillageTreasuryManager implements Listener {
                 < VillageTreasuryStore.MAX_TREASURIES;
     }
 
+    public boolean hasVillage(int villageId) {
+        return treasuries.containsKey(villageId);
+    }
+
+    public boolean intersectsProtectedZones(
+            World world, List<VillageTreasury.Cuboid> workZones) {
+        for (VillageTreasury treasury : treasuries.values()) {
+            if (treasury.belongsTo(world) && treasury.protectedZones().stream()
+                    .anyMatch(existing -> workZones.stream().anyMatch(existing::intersects))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Enregistre la salle construite dans la même transaction que le village.
      */
@@ -286,9 +302,9 @@ public final class VillageTreasuryManager implements Listener {
         );
 
         treasuries.put(villageId, treasury);
-        fullnessByVillage.put(villageId, 0.0D);
         dirty = true;
         try {
+            refreshFullnessIfNeeded(treasury, now);
             updateLedger(treasury, world);
         } catch (RuntimeException | LinkageError failure) {
             /*
@@ -477,16 +493,7 @@ public final class VillageTreasuryManager implements Listener {
         treasury.addDepositedItems(depositedItems);
         dirty = true;
 
-        double fullness = calculateFullness(treasury, world);
-        fullnessByVillage.put(treasury.villageId(), fullness);
-        lastFullnessRefreshAt.put(
-                treasury.villageId(),
-                System.currentTimeMillis()
-        );
-        BossBar bar = bossBars.get(treasury.villageId());
-        if (bar != null) {
-            bar.setProgress(fullness);
-        }
+        refreshFullnessIfNeeded(treasury, System.currentTimeMillis());
         updateLedger(treasury, world);
     }
 
@@ -803,17 +810,15 @@ public final class VillageTreasuryManager implements Listener {
         return bossBars.computeIfAbsent(
                 treasury.villageId(),
                 ignored -> {
+                    Double fullness = fullnessByVillage.get(treasury.villageId());
                     BossBar bar = Bukkit.createBossBar(
-                            BOSS_BAR_TITLE,
+                            fullness == null
+                                    ? BOSS_BAR_TITLE + " (remplissage indisponible)"
+                                    : BOSS_BAR_TITLE,
                             BarColor.YELLOW,
                             BarStyle.SOLID
                     );
-                    bar.setProgress(
-                            fullnessByVillage.getOrDefault(
-                                    treasury.villageId(),
-                                    0.0D
-                            )
-                    );
+                    bar.setProgress(fullness == null ? 0.0D : fullness);
                     bar.setVisible(true);
                     return bar;
                 }
@@ -835,16 +840,18 @@ public final class VillageTreasuryManager implements Listener {
             return;
         }
 
-        double fullness = calculateFullness(treasury, world);
-        fullnessByVillage.put(treasury.villageId(), fullness);
         lastFullnessRefreshAt.put(treasury.villageId(), now);
-        BossBar bar = bossBars.get(treasury.villageId());
-        if (bar != null) {
-            bar.setProgress(fullness);
-        }
+        calculateFullness(treasury, world).ifPresent(fullness -> {
+            fullnessByVillage.put(treasury.villageId(), fullness);
+            BossBar bar = bossBars.get(treasury.villageId());
+            if (bar != null) {
+                bar.setTitle(BOSS_BAR_TITLE);
+                bar.setProgress(fullness);
+            }
+        });
     }
 
-    private double calculateFullness(
+    static OptionalDouble calculateFullness(
             VillageTreasury treasury,
             World world) {
         long occupied = 0L;
@@ -852,7 +859,7 @@ public final class VillageTreasuryManager implements Listener {
         for (VillageTreasury.BlockPoint point
                 : treasury.containers()) {
             if (!world.isChunkLoaded(point.x() >> 4, point.z() >> 4)) {
-                continue;
+                return OptionalDouble.empty();
             }
             BlockState state = world.getBlockAt(
                     point.x(),
@@ -860,7 +867,7 @@ public final class VillageTreasuryManager implements Listener {
                     point.z()
             ).getState();
             if (!(state instanceof Container container)) {
-                continue;
+                return OptionalDouble.empty();
             }
             ItemStack[] contents =
                     container.getInventory().getStorageContents();
@@ -872,15 +879,9 @@ public final class VillageTreasuryManager implements Listener {
             }
         }
         if (slots <= 0L) {
-            return fullnessByVillage.getOrDefault(
-                    treasury.villageId(),
-                    0.0D
-            );
+            return OptionalDouble.empty();
         }
-        return Math.max(
-                0.0D,
-                Math.min(1.0D, occupied / (double) slots)
-        );
+        return OptionalDouble.of(occupied / (double) slots);
     }
 
     private void updateLedger(

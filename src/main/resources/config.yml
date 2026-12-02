@@ -290,11 +290,21 @@ village:
   # Respiration minimale entre les derniers jardins et la face intérieure.
   wallGap: 8
 
-  # Chambre forte royale construite sous le donjon par /village.
+  # Complexe royal souterrain construit en croix sous le donjon par /village.
+  # La salle de construction mesure 50 x 50 blocs et prolonge un couloir
+  # principal de 10 x 90 blocs, bordé de quatre salles de 40 x 20 blocs.
+  # La cote intérieure utile est de 140 blocs du nord au sud, hors murs
+  # extérieurs d'un bloc d'épaisseur. Les salles ont un plafond de 15 blocs
+  # et le couloir un plafond de 5 blocs.
+  # L'accès reste ouvert. Les 60 coffres sont répartis à raison de 12 dans
+  # chacune des cinq salles, sous la surveillance de quatre gardes fixes.
+  # La fiscalité et toutes les protections de la chambre forte sont conservées.
   treasury:
     enabled: true
 
-    # Seul le créateur du village (le roi) ouvre les portes et les coffres.
+    # Seul le créateur du village (le roi) ouvre les coffres. L'accès des
+    # nouvelles salles est un escalier ouvert ; door-open-seconds ne sert plus
+    # qu'aux anciennes salles déjà enregistrées avec des portes verrouillées.
     # La permission mineplugin.village.treasury.admin contourne cette règle.
     owner-only-containers: true
     door-open-seconds: 6

@@ -21,9 +21,10 @@ import java.util.UUID;
  */
 public final class VillageTreasury {
 
-    public static final int CURRENT_PLAN_VERSION = 1;
+    public static final int CURRENT_PLAN_VERSION = 2;
     public static final int REQUIRED_CONTAINER_COUNT = 60;
-    public static final int REQUIRED_DOOR_COUNT = 2;
+    public static final int LEGACY_LOCKED_DOOR_PLAN_VERSION = 1;
+    public static final int LEGACY_REQUIRED_DOOR_COUNT = 2;
     public static final int REQUIRED_GUARD_COUNT = 4;
 
     /**
@@ -242,10 +243,14 @@ public final class VillageTreasury {
                 REQUIRED_CONTAINER_COUNT
         );
         this.ledger = Objects.requireNonNull(ledger, "ledger");
+        int requiredDoorCount = planVersion
+                == LEGACY_LOCKED_DOOR_PLAN_VERSION
+                ? LEGACY_REQUIRED_DOOR_COUNT
+                : 0;
         this.doors = immutableDistinctPoints(
                 doors,
-                REQUIRED_DOOR_COUNT,
-                REQUIRED_DOOR_COUNT
+                requiredDoorCount,
+                requiredDoorCount
         );
         if (!roomBounds.contains(ledger.x(), ledger.y(), ledger.z())
                 || this.containers.stream().anyMatch(point ->
@@ -394,10 +399,23 @@ public final class VillageTreasury {
     }
 
     public boolean isInsideRoom(Location location) {
-        return location != null
-                && location.getWorld() != null
-                && worldId.equals(location.getWorld().getUID())
-                && roomBounds.contains(location);
+        if (location == null || !belongsTo(location.getWorld())
+                || !roomBounds.contains(location)) {
+            return false;
+        }
+        if (planVersion == LEGACY_LOCKED_DOOR_PLAN_VERSION) {
+            return true;
+        }
+        for (Cuboid zone : protectedZones) {
+            // Je garde les passages creusés dans les murs et j'exclus l'escalier.
+            if (zone.maxY() <= roomBounds.maxY() + 1
+                    && location.getBlockY() > zone.minY()
+                    && location.getBlockY() < zone.maxY()
+                    && zone.contains(location)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean protects(Block block) {

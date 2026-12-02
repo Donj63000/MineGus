@@ -1,8 +1,12 @@
 package org.example.village;
 
 import org.bukkit.Material;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.Container;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.example.AugustinServerMock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -10,6 +14,8 @@ import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockito.ArgumentCaptor;
 
+import java.util.List;
+import java.util.OptionalDouble;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -30,7 +36,7 @@ class VillageTreasuryManagerTest {
          * ItemStack#getItemMeta délègue à l'ItemFactory du serveur. Le serveur
          * minimal MockBukkit rend donc le test identique à l'exécution Paper.
          */
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
     }
 
     @AfterEach
@@ -38,6 +44,33 @@ class VillageTreasuryManagerTest {
         if (server != null) {
             MockBukkit.unmock();
         }
+    }
+
+    @Test
+    void fullnessRequiresAllContainerChunksBeforeReportingARatio() {
+        VillageTreasury treasury = mock(VillageTreasury.class);
+        when(treasury.containers()).thenReturn(List.of(
+                new VillageTreasury.BlockPoint(0, 40, 0),
+                new VillageTreasury.BlockPoint(16, 40, 0)));
+        World world = mock(World.class);
+        Block block = mock(Block.class);
+        Container container = mock(Container.class);
+        Inventory inventory = mock(Inventory.class);
+        when(world.getBlockAt(0, 40, 0)).thenReturn(block);
+        when(world.getBlockAt(16, 40, 0)).thenReturn(block);
+        when(block.getState()).thenReturn(container);
+        when(container.getInventory()).thenReturn(inventory);
+        when(inventory.getStorageContents()).thenReturn(
+                new ItemStack[]{new ItemStack(Material.GOLD_INGOT), null});
+        when(world.isChunkLoaded(0, 0)).thenReturn(true);
+
+        assertEquals(OptionalDouble.empty(),
+                VillageTreasuryManager.calculateFullness(treasury, world));
+        verify(world, never()).getBlockAt(16, 40, 0);
+
+        when(world.isChunkLoaded(1, 0)).thenReturn(true);
+        assertEquals(OptionalDouble.of(0.5),
+                VillageTreasuryManager.calculateFullness(treasury, world));
     }
 
     @Test

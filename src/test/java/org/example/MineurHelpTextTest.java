@@ -51,10 +51,10 @@ class MineurHelpTextTest {
         String helpDisabled = ChatColor.stripColor(String.join("\n", Mineur.buildUsageLines(-58, false)));
         assertTrue(helpDisabled.contains("stop-at-y="));
         assertTrue(helpDisabled.contains("-58"));
-        assertTrue(helpDisabled.contains("pose auto=desactivee"));
+        assertTrue(helpDisabled.contains("decors secondaires=desactives"));
 
         String helpEnabled = ChatColor.stripColor(String.join("\n", Mineur.buildUsageLines(-42, true)));
         assertTrue(helpEnabled.contains("-42"));
-        assertTrue(helpEnabled.contains("pose auto=activee"));
+        assertTrue(helpEnabled.contains("decors secondaires=actives"));
     }
 }

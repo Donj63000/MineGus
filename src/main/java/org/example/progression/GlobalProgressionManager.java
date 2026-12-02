@@ -77,6 +77,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 
 /**
@@ -113,6 +114,8 @@ public final class GlobalProgressionManager
 
     private final Map<UUID, PlayerProgress> players = new HashMap<>();
     private final Map<UUID, RateWindow> rateWindows = new HashMap<>();
+    private final LongSupplier nanoTime;
+    private long lastRateWindowCleanup;
 
     private final Object saveStateLock = new Object();
     private final Object diskWriteLock = new Object();
@@ -125,7 +128,13 @@ public final class GlobalProgressionManager
     private volatile boolean persistenceBlocked;
 
     public GlobalProgressionManager(JavaPlugin plugin) {
+        this(plugin, System::nanoTime);
+    }
+
+    GlobalProgressionManager(JavaPlugin plugin, LongSupplier nanoTime) {
         this.plugin = plugin;
+        this.nanoTime = nanoTime;
+        this.lastRateWindowCleanup = nanoTime.getAsLong();
         this.config = ProgressionConfig.load(plugin);
         this.dataFile = new File(plugin.getDataFolder(), "progression.yml");
 
@@ -346,9 +355,7 @@ public final class GlobalProgressionManager
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
-        UUID playerId = event.getPlayer().getUniqueId();
         hud.hide(event.getPlayer());
-        rateWindows.remove(playerId);
         /*
          * Les modificateurs transitoires ne doivent pas être considérés comme
          * persistants par le stockage joueur de Minecraft. Sauvegarder le ratio
@@ -371,7 +378,9 @@ public final class GlobalProgressionManager
             priority = EventPriority.MONITOR,
             ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
-        if (config.getBlockXp(event.getBlockPlaced().getType()) > 0) {
+        if (!AutomatedMiningContext.isActive()
+                && event.canBuild()
+                && config.getBlockXp(event.getBlockPlaced().getType()) > 0) {
             placedBlockTracker.mark(event.getBlockPlaced());
         }
     }
@@ -474,6 +483,10 @@ public final class GlobalProgressionManager
             priority = EventPriority.MONITOR,
             ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
+        if (AutomatedMiningContext.isActive()) {
+            // Le mineur vérifie les protections avant de modifier le monde.
+            return;
+        }
         Block block = event.getBlock();
         int blockXp = config.getBlockXp(block.getType());
         int cropXp = getMatureCropXp(block);
@@ -486,8 +499,7 @@ public final class GlobalProgressionManager
         boolean artificial = blockXp > 0
                 && placedBlockTracker.consume(block);
 
-        if (AutomatedMiningContext.isActive()
-                || !canEarnExperience(event.getPlayer())) {
+        if (!canEarnExperience(event.getPlayer())) {
             return;
         }
 
@@ -902,15 +914,16 @@ public final class GlobalProgressionManager
             return requested;
         }
 
-        long now = System.nanoTime();
-        RateWindow window = rateWindows.computeIfAbsent(
-                playerId,
-                ignored -> new RateWindow(now));
-
-        if (now - window.startedAtNanos >= RATE_WINDOW_NANOS
-                || now < window.startedAtNanos) {
-            window.startedAtNanos = now;
-            window.granted = 0L;
+        long now = nanoTime.getAsLong();
+        if (now - lastRateWindowCleanup >= RATE_WINDOW_NANOS) {
+            rateWindows.values().removeIf(
+                    window -> now - window.startedAtNanos >= RATE_WINDOW_NANOS);
+            lastRateWindowCleanup = now;
+        }
+        RateWindow window = rateWindows.get(playerId);
+        if (window == null || now - window.startedAtNanos >= RATE_WINDOW_NANOS) {
+            window = new RateWindow(now);
+            rateWindows.put(playerId, window);
         }
 
         long remaining = Math.max(
@@ -2177,7 +2190,7 @@ public final class GlobalProgressionManager
     }
 
     private static final class RateWindow {
-        private long startedAtNanos;
+        private final long startedAtNanos;
         private long granted;
 
         private RateWindow(long startedAtNanos) {

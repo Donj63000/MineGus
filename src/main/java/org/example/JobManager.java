@@ -20,6 +20,7 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -74,6 +75,7 @@ public final class JobManager implements Listener, CommandExecutor {
     private volatile long latestWrittenVersion = -1L;
     private long dirtyVersion = 0L;
     private boolean saveQueued = false;
+    private boolean persistenceBlocked;
 
     public JobManager(JavaPlugin plugin) {
         this.plugin = plugin;
@@ -221,7 +223,7 @@ public final class JobManager implements Listener, CommandExecutor {
         }
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
         // Un événement synthétique du PNJ sert uniquement aux protections.
         // Il ne doit jamais être compté comme une casse manuelle du joueur.
@@ -591,7 +593,16 @@ public final class JobManager implements Listener, CommandExecutor {
             return;
         }
 
-        YamlConfiguration config = YamlConfiguration.loadConfiguration(dataFile);
+        YamlConfiguration config = YamlFiles.loadForUpdate(dataFile, plugin.getLogger(), "jobs.yml");
+        if (config == null) {
+            persistenceBlocked = true;
+            return;
+        }
+        if (config.contains("players") && !config.isConfigurationSection("players")) {
+            persistenceBlocked = true;
+            plugin.getLogger().severe("[Job] La section players de jobs.yml est invalide. Écritures suspendues.");
+            return;
+        }
         ConfigurationSection playersSection = config.getConfigurationSection("players");
         if (playersSection == null) {
             return;
@@ -618,6 +629,9 @@ public final class JobManager implements Listener, CommandExecutor {
     }
 
     public void saveJobsSync() {
+        if (persistenceBlocked) {
+            return;
+        }
         long version;
         synchronized (saveStateLock) {
             version = dirtyVersion;
@@ -671,6 +685,9 @@ public final class JobManager implements Listener, CommandExecutor {
     }
 
     private void scheduleAsyncSave() {
+        if (persistenceBlocked) {
+            return;
+        }
         final Map<UUID, SavedJobData> snapshot;
         final long version;
         synchronized (saveStateLock) {

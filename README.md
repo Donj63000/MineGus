@@ -67,7 +67,7 @@ Référence par défaut : `src/main/resources/config.yml`. Modifiez seulement la
 - DonjBot présente puis simule visuellement `/village`, `/mineur`, `/champ`, `/foret`, `/eleveur`, `/garde`, `/armure`, `/army`, `/marchand`, `/job`, `/niveau`, `/minegus` et `/ping`. Les vraies commandes ne sont jamais appelées dans le bac à sable : aucune session métier, structure persistante ou XP n'est créée.
 - DonjBot marche réellement entre les stations. Si le joueur dépasse la distance configurée (15 blocs par défaut), il est rappelé près du guide.
 - Relancer `/tuto` pendant la préparation l'annule ; relancer `/tuto` pendant la visite la quitte et restaure exactement le monde, la position, l'orientation, le mode de jeu, le vol et l'état temporairement modifié.
-- La destination de retour est écrite atomiquement dans `tutorial-returns.yml` avant la première téléportation. Une reconnexion ou un redémarrage après incident effectue automatiquement le retour ; si le monde d'origine est encore déchargé, l'entrée est conservée et reprise dès son chargement. Les mondes marqués comme temporaires sont ensuite déchargés et supprimés sans suivre de lien symbolique.
+- La destination de retour est écrite atomiquement dans `tutorial-returns.yml` avant de modifier le joueur. Une reconnexion après incident restaure la visite indiquée par les données joueur de Paper. Si le monde d'origine est déchargé, le retour reprend dès son chargement. Les mondes marqués comme temporaires sont ensuite déchargés et supprimés sans suivre de lien symbolique.
 - Réglages : `tutorial.enabled`, limite de sessions, distance de rappel, vitesse de DonjBot, budgets de construction, délai de chargement, retour automatique, préfixe/borne/heure/graine du monde.
 
 ### /mineur (permission `mineplugin.mineur.use`)
@@ -96,10 +96,11 @@ Référence par défaut : `src/main/resources/config.yml`. Modifiez seulement la
 
 ### /village (permission `mineplugin.village.use`, opérateur par défaut)
 - `/village` : génère un village semi-organique autour du joueur avec routes, place centrale, maisons, fermes, muraille, arbres, mares, jardins et mobilier. Les lanternes visibles sont complétées par un audit de lumière de bloc qui sécurise aussi les intérieurs, toitures, chemins de ronde et abords immédiats avec des blocs `LIGHT` invisibles.
-- Le donjon contient désormais un escalier vers une grande salle des coffres : double coque d'obsidienne, parement de quartz/diorite façon marbre, or, tapis, éclairage, registre central, sas à doubles portes et 60 coffres individuels. Une barre `Salle des coffres` apparaît seulement dans la chambre principale.
-- Une collecte fiscale globale choisit automatiquement une ressource aléatoire entre les intervalles `village.treasury.tax.min-interval-seconds` et `max-interval-seconds` (1 à 60 secondes par défaut). Tous les matériaux utilisables comme objets sont éligibles, notamment potions, œufs, blocs techniques et spawners. Les échéances hors ligne deviennent des collectes en attente sans forcer le chargement des chunks.
-- Le créateur de `/village` est le roi de cette ville : lui seul ouvre les portes et coffres par défaut. `mineplugin.village.treasury.admin` autorise la maintenance administrative. Hoppers, pistons, explosions, fluides et altérations naturelles ne peuvent pas contourner la protection.
-- Quatre sentinelles fixes de la garnison tiennent les postes de la chambre forte. Elles ne patrouillent pas, mais combattent les monstres à portée et ripostent ensemble lorsqu'un joueur frappe l'une d'elles.
+- Depuis le donjon, un accès ouvert mène à un complexe souterrain en croix. Au nord, une salle de construction de 50 × 50 blocs prolonge un couloir principal de 10 × 90 blocs, qui dessert quatre salles latérales de 40 × 20 blocs. La cote intérieure utile est de 140 blocs du nord au sud, hors murs extérieurs d'un bloc d'épaisseur.
+- Les cinq salles ont un plafond haut de 15 blocs, contre 5 blocs dans le couloir. Les 60 coffres individuels sont répartis à raison de 12 par salle ; le registre central et la barre `Salle des coffres` restent intégrés au complexe.
+- La collecte fiscale existante est conservée : elle choisit automatiquement une ressource aléatoire entre les intervalles `village.treasury.tax.min-interval-seconds` et `max-interval-seconds` (1 à 60 secondes par défaut). Tous les matériaux utilisables comme objets sont éligibles, notamment potions, œufs, blocs techniques et spawners. Les échéances hors ligne deviennent des collectes en attente sans forcer le chargement des chunks.
+- Les protections sont également conservées. Le créateur de `/village` est le roi de cette ville et lui seul ouvre les coffres par défaut. Les anciennes chambres fortes à doubles portes restent relues et sécurisées pour préserver les sauvegardes existantes. `mineplugin.village.treasury.admin` autorise la maintenance administrative. Hoppers, pistons, explosions, fluides et altérations naturelles ne peuvent pas contourner la protection.
+- Quatre sentinelles fixes de la garnison gardent le complexe. Elles ne patrouillent pas, mais combattent les monstres à portée et ripostent ensemble lorsqu'un joueur frappe l'une d'elles.
 - `/village undo` : annule la dernière génération effectuée par son propriétaire. Le rollback retire aussi l'état fiscal et les quatre sentinelles avant de restaurer chaque bloc. `mineplugin.village.admin` autorise l'annulation par un administrateur.
 - Une construction interrompue par l'arrêt du plugin, ou une création incomplète de la banque/garnison, est automatiquement annulée afin de ne jamais laisser de village partiel.
 
@@ -129,7 +130,7 @@ Référence par défaut : `src/main/resources/config.yml`. Modifiez seulement la
 - `/minegus fix forestier|golems` (permission `mineplugin.admin`) : commande de maintenance qui supprime les doublons de forestiers de /foret ou de golems gardes taggés dans tous les mondes.
 
 ## Persistance des données
-Les fonctionnalités persistantes sauvegardent leurs informations (YAML) dans `plugins/MinePlugin/` (`sessions.yml`, `farms.yml`, etc.). Le tutoriel conserve uniquement une destination de secours dans `tutorial-returns.yml`, supprimée après le retour réussi ; ses mondes ne sont jamais sauvegardés. Les autres modules restaurent leurs PNJ et structures au redémarrage. La progression globale est stockée séparément dans `progression.yml` (UUID, dernier nom connu, XP totale et état transitoire de santé nécessaire à une restauration propre) et les métiers restent dans `jobs.yml`. Son écriture est atomique et différée ; un YAML invalide est mis en quarantaine avec un suffixe `.corrupt-<horodatage>.bak` au lieu d’être écrasé. Les deux gardes de `/garde` ne sont jamais sauvegardés et tout garde résiduel est retiré au chargement d’un chunk après un redémarrage.
+Les fonctionnalités persistantes sauvegardent leurs informations (YAML) dans `plugins/MinePlugin/` (`sessions.yml`, `farms.yml`, etc.). Le tutoriel conserve l'état de retour de chaque visite dans `tutorial-returns.yml` jusqu'à une connexion qui confirme le retour ou la préparation interrompue. Ses mondes sont temporaires. Les autres modules restaurent leurs PNJ et structures au redémarrage. La progression globale est stockée séparément dans `progression.yml` (UUID, dernier nom connu, XP totale et état transitoire de santé nécessaire à une restauration propre) et les métiers restent dans `jobs.yml`. Son écriture est atomique et différée ; un YAML invalide est mis en quarantaine avec un suffixe `.corrupt-<horodatage>.bak` au lieu d’être écrasé. Les deux gardes de `/garde` ne sont jamais sauvegardés et tout garde résiduel est retiré au chargement d’un chunk après un redémarrage.
 
 ## Structure du projet
 - `src/main/java/` : code source du plugin.
@@ -207,11 +208,12 @@ Voir `AGENTS.md` pour plus de détails (structure, style, consignes de sécurit�
   - `/marchand reload` (permission `mineplugin.marchand.admin`) : recharge `marchand.yaml` et réapplique les PNJ existants.
 - Interaction : clic droit sur le PNJ pour ouvrir les catégories, navigation par menus 6×9 avec pagination.
 - Règles clés lues dans `plugins/MinePlugin/marchand.yaml` :
-  - `rules.allow_outputs_as_inputs` : si `false`, les items vendus ne peuvent pas être réutilisés comme entrée (anti‑boucle).
+  - `rules.allow_outputs_as_inputs` : si `false`, un matériau distribué par le catalogue est exclu des paiements. Les offres sans moyen de paiement valable sont masquées et signalées dans les logs.
   - `rules.default_caps.per_player_per_day` / `per_server_per_day` : limites par défaut des offres (0 = illimité).
   - `rules.sound_on_trade` et `rules.log_trades` : son et logs console pour chaque échange.
   - `merchant.reset_time_utc` : heure de reset quotidien des compteurs de caps (UTC).
 - Caps par offre : chaque entrée peut surcharger via `caps: { per_player_per_day: N, per_server_per_day: M }`.
+- Les quotas suivent la recette quelle que soit sa place dans le catalogue. La première lecture d'un ancien fichier de quotas utilise l'ordre du catalogue chargé et conserve une copie du fichier initial.
 - Exemple d’offre avec cap serveur :
 ```yaml
 rules:
@@ -238,7 +240,7 @@ categories:
 - Champ : `/champ`, récolte/stockage, suppression des coffres → arrêt automatique.
 - Forêt : `/foret`, coupe/replantation automatique, persistance après redémarrage.
 - Éleveur : `/eleveur`, `/eleveur list`, `/eleveur delete <id>`; vérifier limites d’animaux configurées.
-- Village : exécuter `/village`, descendre l’escalier du donjon, vérifier les 60 coffres, le registre, la barre de zone et les quatre sentinelles fixes ; attendre plusieurs collectes, redémarrer le serveur puis contrôler la persistance et le rattrapage borné ; tester l’accès du roi, le refus d’un autre joueur, les hoppers/pistons/explosions/fluides, l’attaque d’une sentinelle et enfin `/village undo` pour le rollback complet.
+- Village : exécuter `/village`, emprunter l'accès ouvert du donjon et vérifier le plan en croix : salle de construction 50 × 50, couloir 10 × 90, quatre salles 40 × 20, murs d'un bloc, plafonds à 15 blocs dans les salles et à 5 blocs dans le couloir. Contrôler les 60 coffres (12 par salle), le registre, la barre de zone et les quatre sentinelles fixes ; attendre plusieurs collectes, redémarrer le serveur puis contrôler la persistance et le rattrapage borné ; tester l’accès du roi, le refus d’un autre joueur, les hoppers/pistons/explosions/fluides, l’attaque d’une sentinelle et enfin `/village undo` pour le rollback complet.
 - Marchand : spawn avec `/marchand`, ouverture via `/marchand open <joueur>`, tester une offre avec cap quotidien et vérifier le message de blocage après dépassement.
 
 ## Migration depuis une version antérieure au correctif de sécurité

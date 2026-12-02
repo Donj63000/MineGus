@@ -7,6 +7,7 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import org.example.AugustinServerMock;
 import org.example.MinePlugin;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -32,7 +33,7 @@ class GlobalProgressionPersistenceTest {
 
     @Test
     void grantedExperienceIsClampedLeveledAndPersistedByUuid() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
         GlobalProgressionManager progression =
                 plugin.getGlobalProgressionManager();

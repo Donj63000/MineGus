@@ -2,6 +2,7 @@ package org.example.progression;
 
 import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
+import org.example.AugustinServerMock;
 import org.example.MinePlugin;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -22,7 +23,7 @@ class GlobalProgressionCurveTest {
 
     @Test
     void curveStopsAtOneHundredAndEachLevelUpAddsOnePercent() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
         GlobalProgressionManager progression =
                 plugin.getGlobalProgressionManager();

@@ -388,14 +388,17 @@ public final class MineCabinBuilder {
     public static final class BuildResult {
 
         private final Logger logger;
+        private final JavaPlugin plugin;
         private final List<BlockState> snapshots;
         private final List<Location> chestLocations;
         private boolean closed;
 
         private BuildResult(Logger logger,
+                            JavaPlugin plugin,
                             List<BlockState> snapshots,
                             List<Location> chestLocations) {
             this.logger = logger;
+            this.plugin = plugin;
             this.snapshots = new ArrayList<>(snapshots);
             this.chestLocations = List.copyOf(chestLocations);
         }
@@ -413,6 +416,18 @@ public final class MineCabinBuilder {
                 return;
             }
             closed = true;
+            for (BlockState snapshot : snapshots) {
+                try {
+                    Block block = snapshot.getBlock();
+                    if (!Objects.equals(snapshot.getBlockData(), block.getBlockData())) {
+                        AutomatedMiningContext.synchronizeCommittedBlock(plugin, block, true);
+                    }
+                } catch (RuntimeException exception) {
+                    logger.log(Level.WARNING,
+                            "La cabane a été construite, mais la provenance d'un bloc est inconnue.",
+                            exception);
+                }
+            }
             snapshots.clear();
         }
 
@@ -629,7 +644,7 @@ public final class MineCabinBuilder {
         }
 
         List<BlockState> snapshots = snapshotTouchedBlocks(world, resolved);
-        BuildResult result = new BuildResult(logger, snapshots, List.of());
+        BuildResult result = new BuildResult(logger, plugin, snapshots, List.of());
         try {
             clearDecorations(world, plan, resolved, actor, fireProtectionEvents);
             applyPlacements(world, resolved.placements, actor, fireProtectionEvents);
@@ -650,7 +665,7 @@ public final class MineCabinBuilder {
              */
             result.closed = true;
             result.snapshots.clear();
-            return new BuildResult(logger, snapshots, chestLocations);
+            return new BuildResult(logger, plugin, snapshots, chestLocations);
         } catch (RuntimeException exception) {
             result.rollback();
             throw exception;

@@ -1,8 +1,8 @@
 package org.example.tutorial;
 
 import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.example.YamlFiles;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -12,7 +12,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -25,20 +24,22 @@ import java.util.logging.Logger;
 /**
  * Persistance atomique des destinations de retour du tutoriel.
  *
- * <p>Une entrée est écrite avant la première téléportation. Elle n'est retirée
- * qu'après le retour réussi : un crash peut donc au pire provoquer un second
- * retour à la connexion suivante, jamais une perte de position.</p>
+ * <p>Chaque visite est écrite avant la première modification du joueur. Les
+ * entrées précédentes restent disponibles tant que le playerdata chargé à la
+ * connexion n'a pas confirmé qu'elles ne sont plus nécessaires.</p>
  */
 public final class TutorialReturnStore {
 
     private static final String ROOT = "players";
+    private static final String VISITS = "visits";
 
     private final Object lock = new Object();
     private final Path file;
     private final Executor ioExecutor;
     private final Logger logger;
-    private final Map<UUID, TutorialPlayerSnapshot> entries =
+    private final Map<UUID, Map<UUID, TutorialPlayerSnapshot>> entries =
             new LinkedHashMap<>();
+    private boolean persistenceBlocked;
 
     public TutorialReturnStore(
             Path dataFolder,
@@ -51,37 +52,47 @@ public final class TutorialReturnStore {
         load();
     }
 
-    public TutorialPlayerSnapshot get(UUID playerId) {
+    public TutorialPlayerSnapshot get(UUID playerId, UUID visitId) {
         synchronized (lock) {
-            return entries.get(playerId);
+            Map<UUID, TutorialPlayerSnapshot> visits = entries.get(playerId);
+            return visits == null ? null : visits.get(visitId);
         }
     }
 
-    public boolean contains(UUID playerId) {
-        synchronized (lock) {
-            return entries.containsKey(playerId);
-        }
-    }
-
-    public void put(UUID playerId, TutorialPlayerSnapshot snapshot) {
+    public void put(UUID playerId, UUID visitId, TutorialPlayerSnapshot snapshot) {
         Objects.requireNonNull(playerId, "playerId");
         Objects.requireNonNull(snapshot, "snapshot");
         synchronized (lock) {
-            entries.put(playerId, snapshot);
+            entries.computeIfAbsent(playerId, ignored -> new LinkedHashMap<>())
+                    .put(visitId, snapshot);
         }
     }
 
-    public TutorialPlayerSnapshot remove(UUID playerId) {
+    public void discard(UUID playerId, UUID visitId) {
         synchronized (lock) {
-            return entries.remove(playerId);
+            Map<UUID, TutorialPlayerSnapshot> visits = entries.get(playerId);
+            if (visits != null) {
+                visits.remove(visitId);
+                if (visits.isEmpty()) {
+                    entries.remove(playerId);
+                }
+            }
         }
     }
 
-    public Map<UUID, TutorialPlayerSnapshot> snapshot() {
+    /** Supprime les entrées que le playerdata nouvellement chargé écarte. */
+    boolean reconcileLoadedPlayer(UUID playerId, UUID visitId, boolean legacyRestored) {
         synchronized (lock) {
-            return Collections.unmodifiableMap(
-                    new LinkedHashMap<>(entries)
-            );
+            Map<UUID, TutorialPlayerSnapshot> visits = entries.get(playerId);
+            if (visits == null || (visitId != null && !visits.containsKey(visitId))) {
+                return false;
+            }
+            boolean changed = visits.keySet().removeIf(id ->
+                    id == null ? legacyRestored : !id.equals(visitId));
+            if (visits.isEmpty()) {
+                entries.remove(playerId);
+            }
+            return changed;
         }
     }
 
@@ -89,23 +100,27 @@ public final class TutorialReturnStore {
      * Enfile une sauvegarde complète sur l'exécuteur série du tutoriel.
      */
     public CompletableFuture<Void> saveAsync() {
-        Map<UUID, TutorialPlayerSnapshot> copy;
+        if (persistenceBlocked) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Le journal de retour du tutoriel est illisible."));
+        }
+        Map<UUID, Map<UUID, TutorialPlayerSnapshot>> copy = new LinkedHashMap<>();
         synchronized (lock) {
-            copy = new LinkedHashMap<>(entries);
+            entries.forEach((playerId, visits) ->
+                    copy.put(playerId, new LinkedHashMap<>(visits)));
         }
         return CompletableFuture.runAsync(() -> writeSnapshot(copy), ioExecutor);
     }
 
     private void load() {
-        if (!Files.isRegularFile(file)) {
+        YamlConfiguration yaml = YamlFiles.loadForUpdate(file.toFile(), logger, "tutorial-returns.yml");
+        if (yaml == null) {
+            persistenceBlocked = true;
             return;
         }
-
-        YamlConfiguration yaml = new YamlConfiguration();
-        try {
-            yaml.load(file.toFile());
-        } catch (IOException | InvalidConfigurationException exception) {
-            quarantineCorruptFile(exception);
+        if (yaml.contains(ROOT) && !yaml.isConfigurationSection(ROOT)) {
+            persistenceBlocked = true;
+            logger.severe("La section players de tutorial-returns.yml est invalide. Écritures suspendues.");
             return;
         }
 
@@ -132,40 +147,59 @@ public final class TutorialReturnStore {
                 continue;
             }
 
-            try {
-                TutorialPlayerSnapshot snapshot =
-                        TutorialPlayerSnapshot.readFrom(section);
-                if (snapshot != null) {
-                    entries.put(playerId, snapshot);
+            if (section.contains("world-uuid") || section.contains("world-name")) {
+                readVisit(playerId, null, section);
+            }
+            ConfigurationSection visits = section.getConfigurationSection(VISITS);
+            if (visits != null) {
+                for (String rawVisitId : visits.getKeys(false)) {
+                    try {
+                        readVisit(playerId, UUID.fromString(rawVisitId),
+                                visits.getConfigurationSection(rawVisitId));
+                    } catch (IllegalArgumentException exception) {
+                        logger.warning("Identifiant de visite tutoriel invalide pour " + playerId);
+                    }
                 }
-            } catch (RuntimeException exception) {
-                logger.log(
-                        Level.WARNING,
-                        "Entrée de récupération tutoriel invalide pour "
-                                + playerId,
-                        exception
-                );
             }
         }
     }
 
+    private void readVisit(UUID playerId, UUID visitId, ConfigurationSection section) {
+        if (section == null) {
+            return;
+        }
+        try {
+            TutorialPlayerSnapshot snapshot = TutorialPlayerSnapshot.readFrom(section);
+            if (snapshot != null) {
+                put(playerId, visitId, snapshot);
+            }
+        } catch (RuntimeException exception) {
+            logger.log(Level.WARNING,
+                    "Entrée de récupération tutoriel invalide pour " + playerId, exception);
+        }
+    }
+
     private void writeSnapshot(
-            Map<UUID, TutorialPlayerSnapshot> snapshot) {
+            Map<UUID, Map<UUID, TutorialPlayerSnapshot>> snapshot) {
         Path parent = file.getParent();
         Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
 
         try {
             Files.createDirectories(parent);
             YamlConfiguration yaml = new YamlConfiguration();
-            yaml.set("format-version", 1);
+            yaml.set("format-version", 2);
             yaml.set("saved-at", Instant.now().toString());
 
-            for (Map.Entry<UUID, TutorialPlayerSnapshot> entry
+            for (Map.Entry<UUID, Map<UUID, TutorialPlayerSnapshot>> entry
                     : snapshot.entrySet()) {
                 ConfigurationSection section = yaml.createSection(
                         ROOT + "." + entry.getKey()
                 );
-                entry.getValue().writeTo(section);
+                entry.getValue().forEach((visitId, playerSnapshot) -> {
+                    ConfigurationSection destination = visitId == null
+                            ? section : section.createSection(VISITS + "." + visitId);
+                    playerSnapshot.writeTo(destination);
+                });
             }
 
             yaml.save(temporary.toFile());
@@ -215,32 +249,4 @@ public final class TutorialReturnStore {
         }
     }
 
-    private void quarantineCorruptFile(Exception cause) {
-        Path backup = file.resolveSibling(
-                file.getFileName()
-                        + ".corrupt-"
-                        + System.currentTimeMillis()
-                        + ".bak"
-        );
-        try {
-            Files.move(
-                    file,
-                    backup,
-                    StandardCopyOption.REPLACE_EXISTING
-            );
-            logger.log(
-                    Level.SEVERE,
-                    "tutorial-returns.yml est invalide et a été déplacé vers "
-                            + backup.getFileName(),
-                    cause
-            );
-        } catch (IOException moveFailure) {
-            logger.log(
-                    Level.SEVERE,
-                    "tutorial-returns.yml est invalide et n'a pas pu être "
-                            + "mis en quarantaine.",
-                    moveFailure
-            );
-        }
-    }
 }

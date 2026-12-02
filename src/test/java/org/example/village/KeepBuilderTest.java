@@ -53,16 +53,18 @@ class KeepBuilderTest {
 
         for (int x = -11; x <= -5; x++) {
             assertFalse(isAir(blocks, x, BASE_Y + 9, -11));
-            for (int y = BASE_Y + 10; y <= BASE_Y + 13; y++) {
+            for (int y = BASE_Y + 10; y <= BASE_Y + 12; y++) {
                 assertTrue(isAir(blocks, x, y, -11));
             }
         }
         for (int x = 5; x <= 11; x++) {
             assertFalse(isAir(blocks, x, BASE_Y + 9, -11));
-            for (int y = BASE_Y + 10; y <= BASE_Y + 13; y++) {
+            for (int y = BASE_Y + 10; y <= BASE_Y + 12; y++) {
                 assertTrue(isAir(blocks, x, y, -11));
             }
         }
+        assertEquals(Material.STONE_BRICK_STAIRS, blocks.get(key(-11, BASE_Y + 13, -11)));
+        assertEquals(Material.STONE_BRICK_STAIRS, blocks.get(key(11, BASE_Y + 13, -11)));
 
         /*
          * L'ancien mur central a bien été absorbé : le rez-de-chaussée est

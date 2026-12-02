@@ -22,6 +22,7 @@ import java.util.UUID;
 final class TutorialSession {
 
     private final UUID playerId;
+    private final UUID visitId;
     private final TutorialPlayerSnapshot returnSnapshot;
     private final World world;
     private final String worldName;
@@ -36,14 +37,17 @@ final class TutorialSession {
     private int phaseToken;
     private int internalTeleports;
     private long lastRecallNoticeAt;
+    private boolean playerModified;
     private boolean entered;
     private boolean ending;
 
     TutorialSession(
             UUID playerId,
+            UUID visitId,
             TutorialPlayerSnapshot returnSnapshot,
             World world) {
         this.playerId = Objects.requireNonNull(playerId, "playerId");
+        this.visitId = Objects.requireNonNull(visitId, "visitId");
         this.returnSnapshot =
                 Objects.requireNonNull(returnSnapshot, "returnSnapshot");
         this.world = Objects.requireNonNull(world, "world");
@@ -52,6 +56,10 @@ final class TutorialSession {
 
     UUID playerId() {
         return playerId;
+    }
+
+    UUID visitId() {
+        return visitId;
     }
 
     TutorialPlayerSnapshot returnSnapshot() {
@@ -76,6 +84,14 @@ final class TutorialSession {
 
     boolean entered() {
         return entered;
+    }
+
+    boolean playerModified() {
+        return playerModified;
+    }
+
+    void markPlayerModified() {
+        playerModified = true;
     }
 
     void markEntered() {

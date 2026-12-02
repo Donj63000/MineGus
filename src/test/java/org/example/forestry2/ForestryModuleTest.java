@@ -4,6 +4,7 @@ import org.bukkit.command.PluginCommand;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.permissions.Permission;
 import org.bukkit.permissions.PermissionDefault;
+import org.example.AugustinServerMock;
 import org.example.MinePlugin;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -30,7 +31,7 @@ class ForestryModuleTest {
 
     @Test
     void jeLieLesDeuxCommandesAuMemeAdaptateurSansDupliquerLeMoteur() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
 
         assertNotNull(plugin.getForet());
@@ -52,7 +53,7 @@ class ForestryModuleTest {
 
     @Test
     void jeConserveExclusivementLeMoteurHistoriqueQuandV2EstDesactive() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         YamlConfiguration configuration = new YamlConfiguration();
         configuration.set("forester-v2.enabled", false);
 
@@ -65,7 +66,7 @@ class ForestryModuleTest {
 
     @Test
     void jeDeclareLesPermissionsForestieresAvecDesValeursSures() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MockBukkit.load(MinePlugin.class);
 
         Permission use = server.getPluginManager().getPermission("minegus.forester.use");

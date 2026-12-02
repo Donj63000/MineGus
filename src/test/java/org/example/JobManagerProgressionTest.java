@@ -20,7 +20,7 @@ class JobManagerProgressionTest {
 
     @Test
     void progressionCurveAndUnlockThresholdsMatchConfiguration() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
         JobManager jobManager = plugin.getJobManager();
 

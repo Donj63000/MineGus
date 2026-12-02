@@ -19,16 +19,15 @@ public final class TunnelIterator implements MiningIterator {
     public TunnelIterator(World world, MiningCursor cursor, int tunnelHeight) {
         this.world = world;
         this.cursor = cursor;
-        this.worldMinY = effectiveMinimumHeight(world);
-        this.worldMaxY = effectiveMaximumHeight(world, worldMinY);
+        int minimumHeight = world.getMinHeight();
+        int maximumHeight = world.getMaxHeight();
+        this.worldMinY = maximumHeight > minimumHeight ? minimumHeight : -64;
+        this.worldMaxY = maximumHeight > minimumHeight ? maximumHeight : 320;
 
         cursor.width = Math.max(1, cursor.width);
         cursor.length = Math.max(1, cursor.length);
         cursor.height = Math.max(1, tunnelHeight);
 
-        if (cursor.minY == 0 && cursor.y != 0) {
-            cursor.minY = cursor.y;
-        }
         cursor.minY = Math.max(worldMinY, Math.min(worldMaxY - 1, cursor.minY));
         int availableHeight = Math.max(1, worldMaxY - cursor.minY);
         cursor.height = Math.min(cursor.height, availableHeight);
@@ -118,14 +117,4 @@ public final class TunnelIterator implements MiningIterator {
         return Math.min((long) Integer.MAX_VALUE + 1L, (long) start + Math.max(1, size));
     }
 
-    private static int effectiveMinimumHeight(World world) {
-        int minimum = world.getMinHeight();
-        int maximum = world.getMaxHeight();
-        return maximum > minimum ? minimum : -64;
-    }
-
-    private static int effectiveMaximumHeight(World world, int minimum) {
-        int maximum = world.getMaxHeight();
-        return maximum > minimum ? maximum : 320;
-    }
 }

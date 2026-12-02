@@ -32,7 +32,7 @@ class JobManagerPersistenceTest {
 
     @Test
     void saveJobsSyncPersistsLatestMinerProgress() {
-        server = MockBukkit.mock();
+        server = AugustinServerMock.mock();
         MinePlugin plugin = MockBukkit.load(MinePlugin.class);
         JobManager jobManager = plugin.getJobManager();
 

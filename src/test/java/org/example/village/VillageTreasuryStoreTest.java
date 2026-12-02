@@ -36,6 +36,7 @@ class VillageTreasuryStoreTest {
         assertTrue(loaded.writable());
         assertEquals(1, loaded.treasuries().size());
         VillageTreasury actual = loaded.treasuries().get(0);
+        assertEquals(expected.planVersion(), actual.planVersion());
         assertEquals(expected.villageId(), actual.villageId());
         assertEquals(expected.ownerId(), actual.ownerId());
         assertEquals(expected.worldId(), actual.worldId());
@@ -49,6 +50,32 @@ class VillageTreasuryStoreTest {
         assertEquals(expected.nextTaxAtMillis(), actual.nextTaxAtMillis());
         assertEquals(expected.pendingTaxes(), actual.pendingTaxes());
         assertEquals(expected.depositedItems(), actual.depositedItems());
+    }
+
+    @Test
+    void reloadsLegacyPlanWithItsTwoLockedDoors() throws IOException {
+        File folder = Files.createTempDirectory(
+                "village-treasury-legacy-doors"
+        ).toFile();
+        folder.deleteOnExit();
+        VillageTreasury expected = legacyTreasury(41);
+        VillageTreasuryStore store = new VillageTreasuryStore(
+                folder,
+                quietLogger()
+        );
+
+        assertTrue(store.save(List.of(expected)));
+        VillageTreasuryStore.LoadResult loaded = store.load();
+
+        assertTrue(loaded.writable());
+        assertEquals(1, loaded.treasuries().size());
+        VillageTreasury actual = loaded.treasuries().get(0);
+        assertEquals(
+                VillageTreasury.LEGACY_LOCKED_DOOR_PLAN_VERSION,
+                actual.planVersion()
+        );
+        assertEquals(2, actual.doors().size());
+        assertEquals(expected.doors(), actual.doors());
     }
 
     @Test
@@ -157,14 +184,34 @@ class VillageTreasuryStoreTest {
                 List.of(room),
                 containers,
                 new VillageTreasury.BlockPoint(120, 45, -75),
-                List.of(
-                        new VillageTreasury.BlockPoint(119, 45, -61),
-                        new VillageTreasury.BlockPoint(120, 45, -61)
-                ),
+                List.of(),
                 1_234L,
                 5_678L,
                 9,
                 321L
+        );
+    }
+
+    private static VillageTreasury legacyTreasury(int villageId) {
+        VillageTreasury current = treasury(villageId);
+        return new VillageTreasury(
+                VillageTreasury.LEGACY_LOCKED_DOOR_PLAN_VERSION,
+                current.villageId(),
+                current.ownerId(),
+                current.worldId(),
+                current.worldName(),
+                current.roomBounds(),
+                current.protectedZones(),
+                current.containers(),
+                current.ledger(),
+                List.of(
+                        new VillageTreasury.BlockPoint(119, 45, -61),
+                        new VillageTreasury.BlockPoint(120, 45, -61)
+                ),
+                current.createdAtMillis(),
+                current.nextTaxAtMillis(),
+                current.pendingTaxes(),
+                current.depositedItems()
         );
     }
 

@@ -36,7 +36,10 @@ import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
@@ -55,7 +58,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -69,6 +71,8 @@ public final class MerchantManager implements CommandExecutor, Listener {
     private static final int MAX_OUTPUT_STACKS_PER_TRADE = 64;
     private static final int MAX_PERSISTED_CAP_RECORDS = 20_000;
     private static final int MAX_PERSISTED_COUNT = 1_000_000_000;
+    private static final int CAP_FORMAT = 2;
+    private static final String STABLE_OFFER_PREFIX = "v2:";
 
     private final JavaPlugin plugin;
     private final NamespacedKey traderKey;
@@ -84,6 +88,8 @@ public final class MerchantManager implements CommandExecutor, Listener {
     private final List<MerchantCategory> orderedCategories = new ArrayList<>();
     private final Map<String, MerchantCategory> categoriesById = new LinkedHashMap<>();
     private final Map<String, ResolvedOffer> offersById = new HashMap<>();
+    private final Map<String, String> legacyOfferIds = new HashMap<>();
+    private long catalogRevision;
 
     // Règles et limites
     private boolean allowOutputsAsInputs = false;
@@ -96,6 +102,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
     private LocalTime resetTimeUtc = LocalTime.MIDNIGHT;
     private long nextResetEpochMillis = 0L;
     private BukkitTask capSaveTask;
+    private boolean capStorageWritable = true;
 
     // Ensemble de tous les matériaux sortis par le marchand (pour les règles d'inputs)
     private final Set<Material> outputMaterials = EnumSet.noneOf(Material.class);
@@ -121,6 +128,8 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 new LinkedHashMap<>(categoriesById);
         private final Map<String, ResolvedOffer> savedOffers =
                 new HashMap<>(offersById);
+        private final Map<String, String> savedLegacyIds =
+                new HashMap<>(legacyOfferIds);
         private final List<MerchantCategory> savedOrder =
                 new ArrayList<>(orderedCategories);
 
@@ -141,6 +150,8 @@ public final class MerchantManager implements CommandExecutor, Listener {
             categoriesById.putAll(savedCategories);
             offersById.clear();
             offersById.putAll(savedOffers);
+            legacyOfferIds.clear();
+            legacyOfferIds.putAll(savedLegacyIds);
             orderedCategories.clear();
             orderedCategories.addAll(savedOrder);
         }
@@ -197,6 +208,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 return true;
             }
             if (reloadDefinition()) {
+                closeMerchantMenus();
                 discoverExistingMerchants();
                 sender.sendMessage(ChatColor.GREEN
                         + "Configuration du marchand rechargée.");
@@ -368,17 +380,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 );
             }
 
-            /*
-             * Un reload de configuration ne remet pas les quotas à zéro :
-             * cette opération ne doit jamais permettre de contourner les caps
-             * journaliers.
-             */
-            resetCapsIfNeeded();
-            recomputeNextResetEpoch();
-
             outputMaterials.clear();
             categoriesById.clear();
             offersById.clear();
+            legacyOfferIds.clear();
             orderedCategories.clear();
 
             MaterialResolver resolver = new MaterialResolver();
@@ -404,6 +409,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 );
             }
 
+            filterUnpayableOffers();
             List<String> order = Collections.emptyList();
             ConfigurationSection ui = merchantSection != null
                     ? merchantSection.getConfigurationSection("ui")
@@ -424,7 +430,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 }
             }
 
-            pruneCapCounters();
+            // Je ne remets les compteurs à zéro qu'après une validation du catalogue.
+            resetCapsIfNeeded();
+            recomputeNextResetEpoch();
+            catalogRevision++;
             return true;
         } catch (RuntimeException | LinkageError failure) {
             previous.restore();
@@ -489,12 +498,32 @@ public final class MerchantManager implements CommandExecutor, Listener {
      * identifiants qui ne sont plus présents dans la configuration.
      */
     private void loadCapCounters() {
-        if (!capFile.isFile()) {
+        if (Files.notExists(capFile.toPath())) {
             return;
         }
 
-        YamlConfiguration yaml =
-                YamlConfiguration.loadConfiguration(capFile);
+        YamlConfiguration yaml = YamlFiles.loadForUpdate(capFile, plugin.getLogger(), capFile.getName());
+        if (yaml == null) {
+            capStorageWritable = false;
+            return;
+        }
+        int format = yaml.getInt("format-version", 1);
+        if (format > CAP_FORMAT) {
+            capStorageWritable = false;
+            plugin.getLogger().warning("[Marchand] Format des quotas inconnu, fichier conservé.");
+            return;
+        }
+        boolean legacy = format < CAP_FORMAT;
+        if (legacy && capFile.isFile()) {
+            try {
+                Files.copy(capFile.toPath(), capFile.toPath().resolveSibling(
+                        capFile.getName() + ".legacy-" + UUID.randomUUID() + ".bak"));
+            } catch (IOException | SecurityException failure) {
+                capStorageWritable = false;
+                plugin.getLogger().log(java.util.logging.Level.SEVERE,
+                        "[Marchand] Migration suspendue : copie des anciens quotas impossible.", failure);
+            }
+        }
         long now = System.currentTimeMillis();
         long storedReset = yaml.getLong(
                 "next-reset-epoch-millis",
@@ -521,10 +550,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
             if (loadedRecords >= MAX_PERSISTED_CAP_RECORDS) {
                 break;
             }
-            String offerId = Objects.toString(raw.get("offer"), "");
+            String offerId = readCapOfferId(raw.get("offer"), legacy);
             int count = readPersistedCount(raw.get("count"));
-            if (count > 0 && offersById.containsKey(offerId)) {
-                serverDailyCounts.put(offerId, count);
+            if (count > 0 && offerId != null) {
+                serverDailyCounts.merge(offerId, count, MerchantManager::sumCounts);
                 loadedRecords++;
             }
         }
@@ -553,11 +582,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
                     if (loadedRecords >= MAX_PERSISTED_CAP_RECORDS) {
                         break;
                     }
-                    String offerId =
-                            Objects.toString(raw.get("offer"), "");
+                    String offerId = readCapOfferId(raw.get("offer"), legacy);
                     int count = readPersistedCount(raw.get("count"));
-                    if (count > 0 && offersById.containsKey(offerId)) {
-                        counts.put(offerId, count);
+                    if (count > 0 && offerId != null) {
+                        counts.merge(offerId, count, MerchantManager::sumCounts);
                         loadedRecords++;
                     }
                 }
@@ -574,7 +602,22 @@ public final class MerchantManager implements CommandExecutor, Listener {
                             + " compteurs; les entrées restantes sont ignorées."
             );
         }
-        pruneCapCounters();
+        if (legacy) {
+            scheduleCapSave();
+        }
+    }
+
+    private String readCapOfferId(Object rawId, boolean legacy) {
+        String id = Objects.toString(rawId, "");
+        if (legacy) {
+            return legacyOfferIds.get(id);
+        }
+        return id.length() == STABLE_OFFER_PREFIX.length() + 36
+                && id.startsWith(STABLE_OFFER_PREFIX) ? id : null;
+    }
+
+    private static int sumCounts(int first, int second) {
+        return (int) Math.min(MAX_PERSISTED_COUNT, (long) first + second);
     }
 
     private int readPersistedCount(Object value) {
@@ -594,18 +637,8 @@ public final class MerchantManager implements CommandExecutor, Listener {
         return (int) Math.min(parsed, MAX_PERSISTED_COUNT);
     }
 
-    private void pruneCapCounters() {
-        serverDailyCounts.keySet().retainAll(offersById.keySet());
-        playerDailyCounts.values().forEach(
-                counts -> counts.keySet().retainAll(offersById.keySet())
-        );
-        playerDailyCounts.entrySet().removeIf(
-                entry -> entry.getValue().isEmpty()
-        );
-    }
-
     private void scheduleCapSave() {
-        if (capSaveTask != null && !capSaveTask.isCancelled()) {
+        if (!capStorageWritable || (capSaveTask != null && !capSaveTask.isCancelled())) {
             return;
         }
         capSaveTask = Bukkit.getScheduler().runTaskLater(
@@ -619,7 +652,11 @@ public final class MerchantManager implements CommandExecutor, Listener {
     }
 
     private void saveCapCounters() {
+        if (!capStorageWritable) {
+            return;
+        }
         YamlConfiguration yaml = new YamlConfiguration();
+        yaml.set("format-version", CAP_FORMAT);
         yaml.set("next-reset-epoch-millis", nextResetEpochMillis);
 
         List<Map<String, Object>> serverRecords = new ArrayList<>();
@@ -678,7 +715,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
         IngredientDescriptor defaultInput = parseCategoryInput(section.getConfigurationSection("input"), resolver);
         List<Map<?, ?>> offerMaps = section.getMapList("offers");
         MerchantCategory category = new MerchantCategory(id, icon, description, displayName, defaultInput);
-        AtomicInteger counter = new AtomicInteger();
+        int nextLegacyIndex = 0;
         for (Map<?, ?> raw : offerMaps) {
             OfferDefinition definition = OfferDefinition.fromMap(raw);
             if (definition == null) {
@@ -695,8 +732,13 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 plugin.getLogger().warning("Offre ignorée (sortie introuvable) dans " + id + " : " + definition.getOutToken());
                 continue;
             }
+            boolean validCombo = !raw.containsKey("in_combo")
+                    || (!definition.getCombo().isEmpty() && definition.getCombo().size() == requirements.size());
+            if (!validCombo) {
+                plugin.getLogger().warning("Offre ignorée (coût combiné incomplet) dans " + id);
+            }
             for (Material mat : outputs) {
-                if (mat.isAir() || !mat.isItem()) {
+                if (mat.isLegacy() || mat.isAir() || !mat.isItem()) {
                     plugin.getLogger().warning(
                             "Offre ignorée (sortie non distribuable) dans "
                                     + id + " : " + mat
@@ -718,7 +760,16 @@ public final class MerchantManager implements CommandExecutor, Listener {
                     continue;
                 }
 
-                String offerId = id + ":" + counter.getAndIncrement();
+                String legacyId = id + ":" + nextLegacyIndex++;
+                if (!validCombo) {
+                    continue;
+                }
+                String offerId = stableOfferId(id, mat, outputAmount, requirements);
+                legacyOfferIds.put(legacyId, offerId);
+                if (offersById.containsKey(offerId)) {
+                    plugin.getLogger().warning("Offre en double ignorée dans " + id + " : " + mat);
+                    continue;
+                }
                 int capPlayer = definition.getCapPlayerPerDay();
                 if (capPlayer == 0) capPlayer = defaultCapPlayerPerDay;
                 int capServer = definition.getCapServerPerDay();
@@ -739,6 +790,49 @@ public final class MerchantManager implements CommandExecutor, Listener {
             }
         }
         return category;
+    }
+
+    private static String stableOfferId(String category, Material material, int amount,
+                                        List<IngredientRequirement> requirements) {
+        String price = requirements.stream()
+                .map(ingredient -> ingredient.amount + ":" + ingredient.descriptor.materials.stream()
+                        .map(Material::name).sorted().collect(Collectors.joining(",")))
+                .sorted().collect(Collectors.joining(";"));
+        String identity = category.length() + ":" + category + ":" + material.name() + ":" + amount + ":" + price;
+        return STABLE_OFFER_PREFIX + UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void filterUnpayableOffers() {
+        for (MerchantCategory category : categoriesById.values()) {
+            var offers = category.offers.listIterator();
+            while (offers.hasNext()) {
+                ResolvedOffer offer = offers.next();
+                List<IngredientRequirement> payable = new ArrayList<>();
+                for (IngredientRequirement ingredient : offer.requirements) {
+                    Set<Material> allowed = ingredient.descriptor.materials.stream()
+                            .filter(material -> !material.isLegacy() && !material.isAir() && material.isItem()
+                                    && isAllowedAsInput(material))
+                            .collect(Collectors.toCollection(LinkedHashSet::new));
+                    if (allowed.isEmpty()) {
+                        break;
+                    }
+                    payable.add(new IngredientRequirement(new IngredientDescriptor(allowed), ingredient.amount));
+                }
+                if (payable.size() < offer.requirements.size()) {
+                    offers.remove();
+                    offersById.remove(offer.id);
+                    plugin.getLogger().warning("Offre masquée (ingrédient impossible à payer) dans "
+                            + category.id + " : " + offer.outputMaterial);
+                } else {
+                    ResolvedOffer available = new ResolvedOffer(offer.id, category, payable,
+                            offer.outputMaterial, offer.outputAmount, offer.note,
+                            offer.capPlayerPerDay, offer.capServerPerDay);
+                    offers.set(available);
+                    offersById.put(offer.id, available);
+                }
+            }
+        }
+        categoriesById.values().removeIf(category -> category.offers.isEmpty());
     }
 
     private IngredientDescriptor parseCategoryInput(@Nullable ConfigurationSection inputSection, MaterialResolver resolver) {
@@ -799,7 +893,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
     }
 
     private void openCategoryMenu(Player player) {
-        MenuHolder holder = new MenuHolder(MenuType.CATEGORIES, null, 0);
+        MenuHolder holder = new MenuHolder(MenuType.CATEGORIES, null, 0, catalogRevision);
         Inventory inv = Bukkit.createInventory(holder, MENU_SIZE, merchantDisplayName + " - Catégories");
         holder.setInventory(inv);
         for (int i = 0; i < orderedCategories.size() && i < MENU_SIZE; i++) {
@@ -829,7 +923,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
         int maxPages = Math.max(1, (int) Math.ceil(category.offers.size() / (double) OFFERS_PER_PAGE));
         if (page < 0) page = 0;
         if (page >= maxPages) page = maxPages - 1;
-        MenuHolder holder = new MenuHolder(MenuType.OFFERS, category.id, page);
+        MenuHolder holder = new MenuHolder(MenuType.OFFERS, category.id, page, catalogRevision);
         Inventory inv = Bukkit.createInventory(holder, MENU_SIZE,
                 merchantDisplayName + " - " + category.displayName + " (" + (page + 1) + "/" + maxPages + ")");
         holder.setInventory(inv);
@@ -892,6 +986,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
             return;
         }
         event.setCancelled(true);
+        if (holder.revision != catalogRevision || event.getRawSlot() < 0
+                || event.getRawSlot() >= event.getInventory().getSize()) {
+            return;
+        }
         ItemStack current = event.getCurrentItem();
         if (current == null || !current.hasItemMeta()) {
             return;
@@ -907,7 +1005,7 @@ public final class MerchantManager implements CommandExecutor, Listener {
             String categoryId = payload.substring(4);
             MerchantCategory category = categoriesById.get(categoryId);
             if (category != null) {
-                openOfferMenu(player, category, 0);
+                scheduleMenuChange(player, holder, () -> openOfferMenu(player, category, 0));
             }
             return;
         }
@@ -920,22 +1018,31 @@ public final class MerchantManager implements CommandExecutor, Listener {
             return;
         }
         switch (payload) {
-            case "nav:back" -> openCategoryMenu(player);
+            case "nav:back" -> scheduleMenuChange(player, holder, () -> openCategoryMenu(player));
             case "nav:prev" -> {
                 MerchantCategory category = categoriesById.get(holder.categoryId);
                 if (category != null) {
-                    openOfferMenu(player, category, holder.page - 1);
+                    scheduleMenuChange(player, holder, () -> openOfferMenu(player, category, holder.page - 1));
                 }
             }
             case "nav:next" -> {
                 MerchantCategory category = categoriesById.get(holder.categoryId);
                 if (category != null) {
-                    openOfferMenu(player, category, holder.page + 1);
+                    scheduleMenuChange(player, holder, () -> openOfferMenu(player, category, holder.page + 1));
                 }
             }
             default -> {
             }
         }
+    }
+
+    private void scheduleMenuChange(Player player, MenuHolder current, Runnable next) {
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (player.isOnline() && current.revision == catalogRevision
+                    && player.getOpenInventory().getTopInventory().getHolder() == current) {
+                next.run();
+            }
+        });
     }
 
     @EventHandler
@@ -971,6 +1078,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
 
         int newRecords = 0;
         int capPerPlayer = offer.getCapPlayerPerDay();
+        if (!capStorageWritable && (capPerPlayer > 0 || offer.getCapServerPerDay() > 0)) {
+            player.sendMessage(ChatColor.RED + "Les quotas du marchand sont indisponibles.");
+            return false;
+        }
         if (capPerPlayer > 0) {
             Map<String, Integer> perOffer =
                     playerDailyCounts.get(player.getUniqueId());
@@ -1156,6 +1267,10 @@ public final class MerchantManager implements CommandExecutor, Listener {
         }
         saveCapCounters();
 
+        closeMerchantMenus();
+    }
+
+    private void closeMerchantMenus() {
         for (Player player : Bukkit.getOnlinePlayers()) {
             if (player.getOpenInventory()
                     .getTopInventory()
@@ -1458,12 +1573,14 @@ public final class MerchantManager implements CommandExecutor, Listener {
         private final MenuType type;
         private final String categoryId;
         private final int page;
+        private final long revision;
         private Inventory inventory;
 
-        private MenuHolder(MenuType type, String categoryId, int page) {
+        private MenuHolder(MenuType type, String categoryId, int page, long revision) {
             this.type = type;
             this.categoryId = categoryId;
             this.page = page;
+            this.revision = revision;
         }
 
         private void setInventory(Inventory inventory) {
@@ -1513,8 +1630,8 @@ public final class MerchantManager implements CommandExecutor, Listener {
             Object comboObj = raw.get("in_combo");
             if (comboObj instanceof Map<?, ?> map) {
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    String key = entry.getKey().toString();
-                    int value = toInt(entry.getValue(), 0);
+                    String key = Objects.toString(entry.getKey(), "");
+                    int value = toPositiveQuantity(entry.getValue());
                     combo.put(key, value);
                 }
             }
@@ -1540,6 +1657,15 @@ public final class MerchantManager implements CommandExecutor, Listener {
                 }
             }
             return def;
+        }
+
+        private static int toPositiveQuantity(Object value) {
+            try {
+                int quantity = new java.math.BigDecimal(Objects.toString(value, "")).intValueExact();
+                return Math.max(0, quantity);
+            } catch (NumberFormatException | ArithmeticException invalid) {
+                return 0;
+            }
         }
 
         public String getOutToken() {
